@@ -15,8 +15,8 @@ describe('Dashboard rendering', () => {
     expect(markup).not.toContain('Solicitações recentes');
     expect(markup).toContain('value="CNPJ"');
     expect(markup).toContain('CPF/CNPJ não é persistido em claro');
-    expect(markup).toContain('Pasta da sessão');
-    expect(markup).toContain('Inicie uma consulta para criar a pasta');
+    expect(markup).toContain('Arquivos da consulta');
+    expect(markup).toContain('Inicie uma consulta para acompanhar os PDFs.');
   });
 
   it('shows an empty consultation history before data is loaded', () => {

@@ -5,11 +5,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import threading
 import uuid
+import zipfile
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -17,10 +20,11 @@ from pathlib import Path
 from typing import Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from certhub.core.validators import validate_cnpj, validate_cpf
@@ -147,8 +151,15 @@ def _connect() -> sqlite3.Connection:
             return connection
         connection.executescript(
         """
+        CREATE TABLE IF NOT EXISTS workspaces (
+            id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            name_key TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS consultas (
             id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL DEFAULT 'legacy',
             documento_tipo TEXT NOT NULL,
             documento_hash TEXT NOT NULL,
             documento_mascarado TEXT NOT NULL,
@@ -191,6 +202,17 @@ def _connect() -> sqlite3.Connection:
             criado_em TEXT NOT NULL
         );
         """
+        )
+        consultation_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(consultas)")
+        }
+        if "workspace_id" not in consultation_columns:
+            connection.execute(
+                "ALTER TABLE consultas ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'legacy'"
+            )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_consultas_workspace_started "
+            "ON consultas(workspace_id, iniciado_em DESC)"
         )
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(consultas)")}
         if "finalidade" in columns:
@@ -261,6 +283,19 @@ class CaptchaResolution(BaseModel):
     resposta: str = Field(min_length=1, max_length=512)
 
 
+class WorkspaceRegistration(BaseModel):
+    nome: str = Field(min_length=1, max_length=40)
+
+    @field_validator("nome", mode="before")
+    @classmethod
+    def normalize_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = value.strip()
+            if not value or not re.fullmatch(r"[\w .'-]+", value, re.UNICODE):
+                raise ValueError("Use um nome com letras, números, espaços, ponto, hífen ou apóstrofo.")
+        return value
+
+
 class MergePdfsRequest(BaseModel):
     arquivos: list[str] = Field(min_length=1, max_length=50)
 
@@ -312,6 +347,60 @@ class ManualPortalRequest(BaseModel):
 
 
 app = FastAPI(title="SIG-ES | Certidões", version="0.1.0")
+
+
+def _workspace_output_root(workspace_id: str) -> Path:
+    return OUTPUT_ROOT / workspace_id
+
+
+def require_workspace(x_workspace_id: str | None = Header(default=None)) -> str:
+    if not x_workspace_id or len(x_workspace_id) > 128:
+        raise HTTPException(status_code=401, detail="Registre um espaço de trabalho para continuar.")
+    with closing(_connect()) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM workspaces WHERE id = ?", (x_workspace_id,)
+        ).fetchone()
+    if exists is None:
+        raise HTTPException(status_code=401, detail="Espaço de trabalho inválido; registre-se novamente.")
+    return x_workspace_id
+
+
+@app.post("/api/v1/workspaces", status_code=201)
+def register_workspace(request: WorkspaceRegistration):
+    name = request.nome
+    workspace_id = secrets.token_urlsafe(32)
+    with closing(_connect()) as connection, connection:
+        try:
+            connection.execute(
+                "INSERT INTO workspaces (id, display_name, name_key, created_at) VALUES (?, ?, ?, ?)",
+                (workspace_id, name, name.casefold(), datetime.now(UTC).isoformat(timespec="seconds")),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(status_code=409, detail="Esse nome já está em uso. Escolha outro.") from error
+    return {"workspace_id": workspace_id, "nome": name}
+
+
+@app.post("/api/v1/workspaces/login")
+def login_workspace(request: WorkspaceRegistration):
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            "SELECT id, display_name FROM workspaces WHERE name_key = ?",
+            (request.nome.casefold(),),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Não encontramos esse nome cadastrado.")
+    return {"workspace_id": row["id"], "nome": row["display_name"]}
+
+
+@app.get("/api/v1/workspaces/me")
+def get_workspace(workspace_id: str = Depends(require_workspace)):
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            "SELECT display_name FROM workspaces WHERE id = ?", (workspace_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Espaço de trabalho inválido.")
+    return {"workspace_id": workspace_id, "nome": row["display_name"]}
 
 
 @app.get("/", include_in_schema=False)
@@ -452,9 +541,12 @@ def _run_site_task(
         _set_site_status(consultation_id, site_code, "sucesso", result)
 
 
-def _serialize_consultation(connection: sqlite3.Connection, consultation_id: str) -> dict:
+def _serialize_consultation(
+    connection: sqlite3.Connection, consultation_id: str, workspace_id: str
+) -> dict:
     row = connection.execute(
-        "SELECT * FROM consultas WHERE id = ?", (consultation_id,)
+        "SELECT * FROM consultas WHERE id = ? AND workspace_id = ?",
+        (consultation_id, workspace_id),
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Consulta não encontrada.")
@@ -463,7 +555,7 @@ def _serialize_consultation(connection: sqlite3.Connection, consultation_id: str
         (consultation_id,),
     ).fetchall()
     consultation_directory = find_consultation_directory(
-        row["documento_hash"], row["iniciado_em"], OUTPUT_ROOT
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
     )
     pdf_files = []
     if consultation_directory is not None:
@@ -565,7 +657,9 @@ def _serialize_consultation(connection: sqlite3.Connection, consultation_id: str
 
 
 @app.post("/api/v1/consultas", status_code=202)
-def create_consultation(request: ConsultationRequest):
+def create_consultation(
+    request: ConsultationRequest, workspace_id: str = Depends(require_workspace)
+):
     digits = request.normalized_document()
     masked = _mask_document(request.tipo, digits)
     document_hash = hashlib.sha256(digits.encode("ascii")).hexdigest()
@@ -573,15 +667,16 @@ def create_consultation(request: ConsultationRequest):
     if consultation_id:
         with closing(_connect()) as connection, connection:
             existing = connection.execute(
-                "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas WHERE id = ?",
-                (consultation_id,),
+                "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas "
+                "WHERE id = ? AND workspace_id = ?",
+                (consultation_id, workspace_id),
             ).fetchone()
             if existing is None:
                 raise HTTPException(status_code=404, detail="Consulta ativa não encontrada.")
             if existing["documento_tipo"] != request.tipo or existing["documento_hash"] != document_hash:
                 raise HTTPException(status_code=409, detail="A pasta ativa pertence a outro documento.")
             consultation_directory = find_consultation_directory(
-                existing["documento_hash"], existing["iniciado_em"], OUTPUT_ROOT
+                existing["documento_hash"], existing["iniciado_em"], _workspace_output_root(workspace_id)
             )
             if consultation_directory is None:
                 raise HTTPException(status_code=404, detail="Pasta da consulta ativa não encontrada.")
@@ -641,10 +736,12 @@ def create_consultation(request: ConsultationRequest):
                     hashlib.sha256(audit_payload.encode("utf-8")).hexdigest(),
                 ),
             )
-            consultation = _serialize_consultation(connection, consultation_id)
+            consultation = _serialize_consultation(connection, consultation_id, workspace_id)
     else:
         consultation_id = str(uuid.uuid4())
-        consultation_directory, started_at_value = create_consultation_directory(digits, OUTPUT_ROOT)
+        consultation_directory, started_at_value = create_consultation_directory(
+            digits, _workspace_output_root(workspace_id)
+        )
         started_at = started_at_value.isoformat(timespec="seconds")
         with closing(_connect()) as connection, connection:
             last_audit = connection.execute(
@@ -652,8 +749,8 @@ def create_consultation(request: ConsultationRequest):
             ).fetchone()
             previous = last_audit["registro_hash"] if last_audit else None
             connection.execute(
-                "INSERT INTO consultas (id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?)",
-                (consultation_id, request.tipo, document_hash, masked, "em_andamento", started_at),
+                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (consultation_id, workspace_id, request.tipo, document_hash, masked, "em_andamento", started_at),
             )
             connection.executemany(
                 "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
@@ -678,7 +775,7 @@ def create_consultation(request: ConsultationRequest):
                     hashlib.sha256(audit_payload.encode("utf-8")).hexdigest(),
                 ),
             )
-            consultation = _serialize_consultation(connection, consultation_id)
+            consultation = _serialize_consultation(connection, consultation_id, workspace_id)
     priority_sites = [code for code in PRIORITY_CNPJ_CAPTCHA_SITES if code in request.sites and request.tipo == "CNPJ"]
     ordered_sites = [*priority_sites, *(code for code in request.sites if code not in priority_sites)]
     for site_code in ordered_sites:
@@ -699,7 +796,9 @@ def create_consultation(request: ConsultationRequest):
 
 
 @app.post("/api/v1/consultas/manual", status_code=201)
-def create_manual_portal_session(request: ManualPortalRequest):
+def create_manual_portal_session(
+    request: ManualPortalRequest, workspace_id: str = Depends(require_workspace)
+):
     digits = request.normalized_document()
     masked = _mask_document(request.tipo, digits)
     document_hash = hashlib.sha256(digits.encode("ascii")).hexdigest()
@@ -707,15 +806,16 @@ def create_manual_portal_session(request: ManualPortalRequest):
     if consultation_id:
         with closing(_connect()) as connection, connection:
             existing = connection.execute(
-                "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas WHERE id = ?",
-                (consultation_id,),
+                "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas "
+                "WHERE id = ? AND workspace_id = ?",
+                (consultation_id, workspace_id),
             ).fetchone()
             if existing is None:
                 raise HTTPException(status_code=404, detail="Consulta ativa não encontrada.")
             if existing["documento_tipo"] != request.tipo or existing["documento_hash"] != document_hash:
                 raise HTTPException(status_code=409, detail="A pasta ativa pertence a outro documento.")
             consultation_directory = find_consultation_directory(
-                existing["documento_hash"], existing["iniciado_em"], OUTPUT_ROOT
+                existing["documento_hash"], existing["iniciado_em"], _workspace_output_root(workspace_id)
             )
             if consultation_directory is None:
                 raise HTTPException(status_code=404, detail="Pasta da consulta ativa não encontrada.")
@@ -767,10 +867,12 @@ def create_manual_portal_session(request: ManualPortalRequest):
                     hashlib.sha256(audit_payload.encode("utf-8")).hexdigest(),
                 ),
             )
-            consultation = _serialize_consultation(connection, consultation_id)
+            consultation = _serialize_consultation(connection, consultation_id, workspace_id)
     else:
         consultation_id = str(uuid.uuid4())
-        consultation_directory, started_at_value = create_consultation_directory(digits, OUTPUT_ROOT)
+        consultation_directory, started_at_value = create_consultation_directory(
+            digits, _workspace_output_root(workspace_id)
+        )
         started_at = started_at_value.isoformat(timespec="seconds")
         with closing(_connect()) as connection, connection:
             last_audit = connection.execute(
@@ -778,8 +880,8 @@ def create_manual_portal_session(request: ManualPortalRequest):
             ).fetchone()
             previous = last_audit["registro_hash"] if last_audit else None
             connection.execute(
-                "INSERT INTO consultas (id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?)",
-                (consultation_id, request.tipo, document_hash, masked, "aguardando_manual", started_at),
+                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (consultation_id, workspace_id, request.tipo, document_hash, masked, "aguardando_manual", started_at),
             )
             connection.execute(
                 "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
@@ -804,7 +906,7 @@ def create_manual_portal_session(request: ManualPortalRequest):
                     hashlib.sha256(audit_payload.encode("utf-8")).hexdigest(),
                 ),
             )
-            consultation = _serialize_consultation(connection, consultation_id)
+            consultation = _serialize_consultation(connection, consultation_id, workspace_id)
     portal = next(site for site in SITE_CATALOG if site["codigo"] == request.site)
     return {
         "consulta_id": consultation_id,
@@ -817,11 +919,13 @@ def create_manual_portal_session(request: ManualPortalRequest):
 
 
 @app.post("/api/v1/consultas/{consultation_id}/sites/simples_nacional/manual")
-def continue_simples_nacional_manually(consultation_id: str):
+def continue_simples_nacional_manually(
+    consultation_id: str, workspace_id: str = Depends(require_workspace)
+):
     with closing(_connect()) as connection, connection:
         consultation = connection.execute(
-            "SELECT documento_tipo, status FROM consultas WHERE id = ?",
-            (consultation_id,),
+            "SELECT documento_tipo, status FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
         ).fetchone()
         site = connection.execute(
             "SELECT status FROM consulta_sites WHERE consulta_id = ? AND site_codigo = 'simples_nacional'",
@@ -846,10 +950,12 @@ def continue_simples_nacional_manually(consultation_id: str):
             "detalhe": "Abra o portal oficial e salve simples_nacional.pdf na pasta desta sessão.",
         })
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ?",
-            (consultation_id,),
+            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
         ).fetchone()
-    directory = find_consultation_directory(row["documento_hash"], row["iniciado_em"], OUTPUT_ROOT)
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
     if directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
     portal = next(site for site in SITE_CATALOG if site["codigo"] == "simples_nacional")
@@ -863,30 +969,45 @@ def continue_simples_nacional_manually(consultation_id: str):
 
 
 @app.get("/api/v1/consultas")
-def list_consultations():
+def list_consultations(workspace_id: str = Depends(require_workspace)):
     with closing(_connect()) as connection:
         rows = connection.execute(
-            "SELECT id FROM consultas ORDER BY iniciado_em DESC LIMIT 25"
+            "SELECT id FROM consultas WHERE workspace_id = ? ORDER BY iniciado_em DESC LIMIT 25",
+            (workspace_id,),
         ).fetchall()
-        return {"consultas": [_serialize_consultation(connection, row["id"]) for row in rows]}
+        return {
+            "consultas": [
+                _serialize_consultation(connection, row["id"], workspace_id) for row in rows
+            ]
+        }
 
 
 @app.get("/api/v1/consultas/{consultation_id}")
-def get_consultation(consultation_id: str):
+def get_consultation(
+    consultation_id: str, workspace_id: str = Depends(require_workspace)
+):
     with closing(_connect()) as connection:
-        return {"consulta": _serialize_consultation(connection, consultation_id)}
+        return {"consulta": _serialize_consultation(connection, consultation_id, workspace_id)}
 
 
 @app.post("/api/v1/consultas/{consultation_id}/captcha/{captcha_id}")
-def resolve_captcha(consultation_id: str, captcha_id: str, resolution: CaptchaResolution):
+def resolve_captcha(
+    consultation_id: str,
+    captcha_id: str,
+    resolution: CaptchaResolution,
+    workspace_id: str = Depends(require_workspace),
+):
     with CAPTCHA_LOCK:
         gate = PENDING_CAPTCHAS.get(captcha_id)
         if gate is None:
             raise HTTPException(status_code=410, detail="Captcha expirado ou já respondido.")
         with closing(_connect()) as connection:
             captcha = connection.execute(
-                "SELECT tipo, status FROM captchas_pendentes WHERE id = ? AND consulta_id = ?",
-                (captcha_id, consultation_id),
+                "SELECT captchas_pendentes.tipo, captchas_pendentes.status "
+                "FROM captchas_pendentes JOIN consultas ON consultas.id = captchas_pendentes.consulta_id "
+                "WHERE captchas_pendentes.id = ? AND captchas_pendentes.consulta_id = ? "
+                "AND consultas.workspace_id = ?",
+                (captcha_id, consultation_id, workspace_id),
             ).fetchone()
         if captcha is None or captcha["status"] != "aguardando":
             raise HTTPException(status_code=404, detail="Captcha pendente não encontrado.")
@@ -898,20 +1019,23 @@ def resolve_captcha(consultation_id: str, captcha_id: str, resolution: CaptchaRe
 
 
 @app.get("/api/v1/consultas/{consultation_id}/sites/{site_code}/pdf")
-def download_site_pdf(consultation_id: str, site_code: str):
+def download_site_pdf(
+    consultation_id: str, site_code: str, workspace_id: str = Depends(require_workspace)
+):
     with closing(_connect()) as connection:
         consultation = connection.execute(
             "SELECT consulta_sites.status, consulta_sites.resultado, consultas.documento_hash, consultas.iniciado_em "
             "FROM consulta_sites JOIN consultas ON consultas.id = consulta_sites.consulta_id "
-            "WHERE consulta_sites.consulta_id = ? AND consulta_sites.site_codigo = ?",
-            (consultation_id, site_code),
+            "WHERE consulta_sites.consulta_id = ? AND consulta_sites.site_codigo = ? "
+            "AND consultas.workspace_id = ?",
+            (consultation_id, site_code, workspace_id),
         ).fetchone()
     if consultation is None or consultation["status"] != "sucesso" or not consultation["resultado"]:
         raise HTTPException(status_code=404, detail="PDF ainda não disponível.")
     flow_code = {"compras_gov": "sicaf", "receita_cnpj": "receita_inss_cnpj", "receita_cpf": "receita_inss_cpf", "fgts_crf": "fgts", "cnj_improbidade": "inelegibilidade_cnj", "cgu_certidoes": "ceis_cgu", "receita_cnpj_comprovante": "cartao_cnpj", "tcu_licitantes": "tcu_inidoneos"}.get(site_code, site_code)
     flow = SITE_FLOWS.get(flow_code)
     consultation_directory = find_consultation_directory(
-        consultation["documento_hash"], consultation["iniciado_em"], OUTPUT_ROOT
+        consultation["documento_hash"], consultation["iniciado_em"], _workspace_output_root(workspace_id)
     )
     if flow is None or consultation_directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
@@ -921,16 +1045,158 @@ def download_site_pdf(consultation_id: str, site_code: str):
     return FileResponse(file_path, media_type="application/pdf", filename=file_path.name)
 
 
-@app.post("/api/v1/consultas/{consultation_id}/pdf/unir")
-def merge_consultation_pdfs(consultation_id: str, request: MergePdfsRequest):
+@app.post("/api/v1/consultas/{consultation_id}/sites/{site_code}/upload")
+async def upload_manual_pdf(
+    consultation_id: str,
+    site_code: str,
+    request: Request,
+    workspace_id: str = Depends(require_workspace),
+):
+    expected_file_id = MANUAL_PDF_FILE_IDS.get(site_code)
+    if expected_file_id is None:
+        raise HTTPException(status_code=404, detail="Este portal não aceita envio manual de PDF.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/pdf":
+        raise HTTPException(status_code=415, detail="Envie o arquivo com o tipo application/pdf.")
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > 50 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="O PDF excede o limite de 50 MB.")
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Tamanho do arquivo inválido.") from error
+    contents = await request.body()
+    if len(contents) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="O PDF excede o limite de 50 MB.")
+    if not contents.startswith(b"%PDF-"):
+        raise HTTPException(status_code=422, detail="O arquivo enviado não é um PDF válido.")
+    try:
+        reader = PdfReader(BytesIO(contents), strict=True)
+        if reader.is_encrypted or not reader.pages:
+            raise HTTPException(status_code=422, detail="O PDF está protegido ou não contém páginas.")
+    except HTTPException:
+        raise
+    except (PdfReadError, ValueError, OSError, EOFError) as error:
+        raise HTTPException(status_code=422, detail="Não foi possível ler o PDF enviado.") from error
+
+    with closing(_connect()) as connection:
+        consultation = connection.execute(
+            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+        site = connection.execute(
+            "SELECT status FROM consulta_sites WHERE consulta_id = ? AND site_codigo = ?",
+            (consultation_id, site_code),
+        ).fetchone()
+    if consultation is None or site is None:
+        raise HTTPException(status_code=404, detail="Consulta ou portal não encontrado.")
+    if site["status"] not in {"aguardando_manual", "erro"}:
+        raise HTTPException(status_code=409, detail="Este portal não está aguardando um PDF manual.")
+    directory = find_consultation_directory(
+        consultation["documento_hash"], consultation["iniciado_em"], _workspace_output_root(workspace_id)
+    )
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    destination = directory / f"{expected_file_id}.pdf"
+    temporary = directory / f".{expected_file_id}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_bytes(contents)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    result = {
+        "arquivo": destination.name,
+        "pdf_sha256": hashlib.sha256(contents).hexdigest(),
+        "detalhe": "PDF oficial enviado pelo operador e validado.",
+    }
+    with closing(_connect()) as connection, connection:
+        connection.execute(
+            "UPDATE consulta_sites SET status = 'sucesso', resultado = ? "
+            "WHERE consulta_id = ? AND site_codigo = ? AND status IN ('aguardando_manual', 'erro')",
+            (json.dumps(result, ensure_ascii=False), consultation_id, site_code),
+        )
+        statuses = [
+            row["status"] for row in connection.execute(
+                "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
+            )
+        ]
+        overall = (
+            "concluida"
+            if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses)
+            else "em_andamento"
+        )
+        connection.execute(
+            "UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id)
+        )
+        _record_event(connection, consultation_id, "site_concluido", {
+            "site_codigo": site_code, "status": "sucesso", "resultado": result,
+        })
+        _record_event(connection, consultation_id, "consulta_atualizada", {"status": overall})
+    return {"status": "sucesso", "arquivo": destination.name, "sha256": result["pdf_sha256"]}
+
+
+@app.get("/api/v1/consultas/{consultation_id}/download.zip")
+def download_consultation_zip(
+    consultation_id: str, workspace_id: str = Depends(require_workspace)
+):
     with closing(_connect()) as connection:
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ?",
-            (consultation_id,),
+            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Consulta não encontrada.")
-    directory = find_consultation_directory(row["documento_hash"], row["iniciado_em"], OUTPUT_ROOT)
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    archive = BytesIO()
+    included = 0
+    with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for path in sorted(directory.glob("*.pdf"), key=lambda item: item.name.casefold()):
+            if not path.is_file():
+                continue
+            contents = path.read_bytes()
+            if not contents.startswith(b"%PDF-"):
+                continue
+            try:
+                reader = PdfReader(BytesIO(contents), strict=True)
+                if reader.is_encrypted or not reader.pages:
+                    continue
+            except (PdfReadError, ValueError, OSError, EOFError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"O arquivo {path.name} não passou na validação PDF.",
+                ) from error
+            zipped.writestr(path.name, contents)
+            included += 1
+    if not included:
+        raise HTTPException(status_code=404, detail="Ainda não há PDFs válidos para baixar.")
+    archive.seek(0)
+    filename = f"certidoes_{datetime.now(UTC):%Y%m%d_%H%M%S}.zip"
+    return StreamingResponse(
+        archive,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/v1/consultas/{consultation_id}/pdf/unir")
+def merge_consultation_pdfs(
+    consultation_id: str,
+    request: MergePdfsRequest,
+    workspace_id: str = Depends(require_workspace),
+):
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Consulta não encontrada.")
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
     if directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
 
@@ -992,15 +1258,19 @@ def _open_directory(path: Path) -> None:
 
 
 @app.post("/api/v1/consultas/{consultation_id}/abrir-pasta")
-def open_consultation_directory(consultation_id: str):
+def open_consultation_directory(
+    consultation_id: str, workspace_id: str = Depends(require_workspace)
+):
     with closing(_connect()) as connection:
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ?",
-            (consultation_id,),
+            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Consulta não encontrada.")
-    directory = find_consultation_directory(row["documento_hash"], row["iniciado_em"], OUTPUT_ROOT)
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
     if directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
     _open_directory(directory)
@@ -1009,14 +1279,33 @@ def open_consultation_directory(consultation_id: str):
 
 @app.websocket("/api/v1/consultas/{consultation_id}/stream")
 async def consultation_stream(websocket: WebSocket, consultation_id: str):
-    await websocket.accept()
+    protocol = websocket.headers.get("sec-websocket-protocol", "")
+    prefix = "sigi.workspace."
+    workspace_id = ""
+    for item in protocol.split(","):
+        item = item.strip()
+        if item.startswith(prefix):
+            workspace_id = item[len(prefix):]
+            break
+    with closing(_connect()) as connection:
+        owned = connection.execute(
+            "SELECT 1 FROM consultas WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+    if not workspace_id or owned is None:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept(subprotocol=f"sigi.workspace.{workspace_id}")
     last_event_id = 0
     try:
         while True:
             with closing(_connect()) as connection:
                 events = connection.execute(
-                    "SELECT id, evento, payload, criado_em FROM consulta_eventos WHERE consulta_id = ? AND id > ? ORDER BY id LIMIT 100",
-                    (consultation_id, last_event_id),
+                    "SELECT consulta_eventos.id, consulta_eventos.evento, consulta_eventos.payload, consulta_eventos.criado_em "
+                    "FROM consulta_eventos JOIN consultas ON consultas.id = consulta_eventos.consulta_id "
+                    "WHERE consulta_eventos.consulta_id = ? AND consultas.workspace_id = ? "
+                    "AND consulta_eventos.id > ? ORDER BY consulta_eventos.id LIMIT 100",
+                    (consultation_id, workspace_id, last_event_id),
                 ).fetchall()
             for event in events:
                 last_event_id = event["id"]

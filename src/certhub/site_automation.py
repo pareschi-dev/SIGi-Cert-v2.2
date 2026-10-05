@@ -823,9 +823,13 @@ def _run_receita_cnpj_macro(
     document: str,
     target: Path,
     on_status: StatusHandler | None = None,
+    on_captcha: CaptchaHandler | None = None,
 ) -> None:
     """Run the Receita CNPJ query flow without falling through to a different issuance path."""
+    captcha_handled = False
+
     def wait_for_url(page, fragment: str, timeout_ms: int, timeout_message: str) -> None:
+        nonlocal captcha_handled
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
             error_notice = _visible_locator(page, flow.get("query_error", []))
@@ -842,6 +846,10 @@ def _run_receita_cnpj_macro(
                 raise SiteAutomationError(
                     "Receita CNPJ: o portal oficial informou que não foi possível concluir a consulta. "
                     "Nenhum PDF foi emitido."
+                )
+            if not captcha_handled and on_captcha is not None:
+                captcha_handled = _handle_visible_captcha_if_present(
+                    page, "receita_inss_cnpj", flow, on_status or (lambda *_args: None), on_captcha
                 )
             route = page.url.split("#", 1)[-1].rstrip("#")
             if route.endswith(fragment):
@@ -1033,21 +1041,31 @@ def _run_simples_nacional_macro(page, flow: dict, document: str, target: Path, o
     document_locator.fill(re.sub(r"\D", "", document))
     _handle_visible_captcha_if_present(page, "simples_nacional", flow, on_status, on_captcha)
     _click_required(page, flow["submit"], "Simples Nacional: botão Consultar não localizado.")
-    _handle_visible_captcha_if_present(page, "simples_nacional", flow, on_status, on_captcha)
+    captcha_handled = _handle_visible_captcha_if_present(
+        page, "simples_nacional", flow, on_status, on_captcha
+    )
     result_deadline = time.monotonic() + flow.get("result_timeout_ms", 20000) / 1000
     result_found = False
     while time.monotonic() < result_deadline:
         if _visible_locator(page, flow["result_notice"]) is not None:
             result_found = True
             break
-        _handle_visible_captcha_if_present(page, "simples_nacional", flow, on_status, on_captcha)
+        if not captcha_handled:
+            captcha_handled = _handle_visible_captcha_if_present(
+                page, "simples_nacional", flow, on_status, on_captcha
+            )
+        if not captcha_handled and _has_hcaptcha_frame(page):
+            if flow.get("execution_mode") == "INTERNO":
+                raise SiteAutomationError(
+                    "Simples Nacional: a Receita carregou um iframe hCaptcha durante a consulta "
+                    "headless; a consulta foi interrompida sem tentar resolver ou contornar o desafio."
+                )
         page.wait_for_timeout(250)
     if not result_found:
-        if _has_hcaptcha_frame(page):
+        if captcha_handled and _has_hcaptcha_frame(page):
             raise SiteAutomationError(
-                "Simples Nacional: a Receita carregou um iframe hCaptcha após Consultar, "
-                "mas o desafio não ficou visível para resolução automática (proibida). "
-                "A consulta headless foi interrompida; abra o portal manualmente para concluir e salvar o PDF."
+                "Simples Nacional: o portal manteve o hCaptcha após a confirmação humana e não apresentou "
+                "o resultado dentro do prazo. Nenhum PDF foi emitido."
             )
         raise SiteAutomationError(
             "Simples Nacional: o portal não mostrou 'Situação Atual' após Consultar. "
@@ -1287,7 +1305,7 @@ def run_site(
                 return _build_pdf_result(site_code, flow, target)
 
             if site_code == "receita_inss_cnpj":
-                _run_receita_cnpj_macro(page, flow, document, target, on_status)
+                _run_receita_cnpj_macro(page, flow, document, target, on_status, on_captcha)
                 return _build_pdf_result(site_code, flow, target)
 
             if site_code == "cndt":

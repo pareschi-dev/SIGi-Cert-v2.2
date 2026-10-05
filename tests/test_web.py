@@ -1,5 +1,7 @@
 import sqlite3
 import threading
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -16,12 +18,20 @@ from certhub.web import (
     SITE_EXECUTOR,
     _connect,
     app,
+    require_workspace,
 )
 
 
 @pytest.fixture(autouse=True)
 def prevent_external_portal_access(monkeypatch):
     monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: None)
+    previous_override = app.dependency_overrides.get(require_workspace)
+    app.dependency_overrides[require_workspace] = lambda: "test-workspace"
+    yield
+    if previous_override is None:
+        app.dependency_overrides.pop(require_workspace, None)
+    else:
+        app.dependency_overrides[require_workspace] = previous_override
 
 
 def test_site_executor_limits_concurrency_to_three_portals():
@@ -502,7 +512,10 @@ def test_websocket_streams_consultation_events(monkeypatch, tmp_path):
     )
     consultation_id = response.json()["consulta_id"]
 
-    with client.websocket_connect(f"/api/v1/consultas/{consultation_id}/stream") as websocket:
+    with client.websocket_connect(
+        f"/api/v1/consultas/{consultation_id}/stream",
+        subprotocols=["sigi.workspace.test-workspace"],
+    ) as websocket:
         event = websocket.receive_json()
 
     assert event["evento"] == "consulta_iniciada"
@@ -609,6 +622,114 @@ def test_open_folder_endpoint_opens_only_the_consultation_folder(monkeypatch, tm
 
     assert opened_response.status_code == 200
     assert opened == [Path(response.json()["pasta_destino"])]
+
+
+def test_workspace_names_are_unique_and_consultation_files_are_isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    output_root = tmp_path / "downloads"
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda function, *args: function(*args))
+
+    def fake_run_site(consultation_id, site_code, document, on_status, on_captcha, target_root, additional_data=None, **kwargs):
+        target_root = Path(target_root)
+        target_root.mkdir(parents=True, exist_ok=True)
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        with (target_root / "receita_cnpj.pdf").open("wb") as output:
+            pdf.write(output)
+        pdf.close()
+        return {"site_codigo": site_code, "pdf_sha256": "b" * 64}
+
+    monkeypatch.setattr(web_module, "run_site", fake_run_site)
+    client = TestClient(app)
+    app.dependency_overrides.pop(require_workspace, None)
+    first = client.post("/api/v1/workspaces", json={"nome": "Ana"})
+    second = client.post("/api/v1/workspaces", json={"nome": "Bruno"})
+    duplicate = client.post("/api/v1/workspaces", json={"nome": "ana"})
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert duplicate.status_code == 409
+    assert first.json()["workspace_id"] != second.json()["workspace_id"]
+    login = client.post("/api/v1/workspaces/login", json={"nome": "ANA"})
+    missing_login = client.post("/api/v1/workspaces/login", json={"nome": "Carla"})
+    assert login.status_code == 200
+    assert login.json()["workspace_id"] == first.json()["workspace_id"]
+    assert login.json()["nome"] == "Ana"
+    assert missing_login.status_code == 404
+    assert client.get("/api/v1/consultas").status_code == 401
+    ana_headers = {"X-Workspace-ID": first.json()["workspace_id"]}
+    bruno_headers = {"X-Workspace-ID": second.json()["workspace_id"]}
+    started = client.post(
+        "/api/v1/consultas",
+        headers=ana_headers,
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "sites": ["receita_inss_cnpj"],
+        },
+    )
+    consultation_id = started.json()["consulta_id"]
+    assert client.get("/api/v1/workspaces/me", headers=ana_headers).json()["nome"] == "Ana"
+    assert client.get("/api/v1/consultas", headers=bruno_headers).json() == {"consultas": []}
+    assert client.get(f"/api/v1/consultas/{consultation_id}", headers=bruno_headers).status_code == 404
+    assert client.get(
+        f"/api/v1/consultas/{consultation_id}/sites/receita_inss_cnpj/pdf",
+        headers=bruno_headers,
+    ).status_code == 404
+    assert client.get(
+        f"/api/v1/consultas/{consultation_id}/sites/receita_inss_cnpj/pdf",
+        headers=ana_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/v1/consultas/{consultation_id}/download.zip", headers=bruno_headers
+    ).status_code == 404
+    assert client.post(
+        f"/api/v1/consultas/{consultation_id}/pdf/unir",
+        headers=bruno_headers,
+        json={"arquivos": ["receita_cnpj.pdf"]},
+    ).status_code == 404
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=100, height=100)
+    pdf_bytes = BytesIO()
+    pdf.write(pdf_bytes)
+    pdf.close()
+    manual = client.post(
+        "/api/v1/consultas/manual",
+        headers=bruno_headers,
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "site": "cndt",
+            "consulta_id": consultation_id,
+        },
+    )
+    assert manual.status_code == 404
+    manual = client.post(
+        "/api/v1/consultas/manual",
+        headers=ana_headers,
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "site": "cndt",
+            "consulta_id": consultation_id,
+        },
+    )
+    assert manual.status_code == 201
+    uploaded = client.post(
+        f"/api/v1/consultas/{consultation_id}/sites/cndt/upload",
+        headers={**ana_headers, "Content-Type": "application/pdf"},
+        content=pdf_bytes.getvalue(),
+    )
+    assert uploaded.status_code == 200
+    archive = client.get(
+        f"/api/v1/consultas/{consultation_id}/download.zip", headers=ana_headers
+    )
+    assert archive.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
+        assert set(zipped.namelist()) == {"receita_cnpj.pdf", "cndt.pdf"}
+    assert (output_root / first.json()["workspace_id"]).is_dir()
+    assert (output_root / second.json()["workspace_id"]).is_dir() is False
 
 
 def test_all_portals_in_one_consultation_share_the_same_flat_download_folder(monkeypatch, tmp_path):

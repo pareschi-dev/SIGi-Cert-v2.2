@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import sigiLogo from '../../../logo/logo_sigi_06_monograma_abstrato.png';
 
 type Site = {
   codigo: string;
@@ -39,6 +40,23 @@ type CaptchaPrompt = {
   mensagem?: string;
 };
 
+type WorkspaceIdentity = { id: string; name: string };
+const workspaceStorageKey = 'sigi-certidoes-workspace';
+
+function readSavedWorkspace(): WorkspaceIdentity | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = window.localStorage.getItem(workspaceStorageKey);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved) as Partial<WorkspaceIdentity>;
+    return typeof parsed.id === 'string' && typeof parsed.name === 'string'
+      ? { id: parsed.id, name: parsed.name }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 const manualPdfNames: Record<string, string> = {
   cndt: 'cndt.pdf',
   ceis_cgu: 'cgu_certidoes.pdf',
@@ -64,6 +82,14 @@ export function movePdfInOrder(files: string[], filename: string, targetIndex: n
 }
 
 export function Dashboard() {
+  const [savedWorkspace, setSavedWorkspace] = useState<WorkspaceIdentity | null>(readSavedWorkspace);
+  const [workspaceId, setWorkspaceId] = useState(savedWorkspace?.id ?? '');
+  const [workspaceName, setWorkspaceName] = useState(savedWorkspace?.name ?? '');
+  const [workspaceNameInput, setWorkspaceNameInput] = useState('');
+  const [workspaceFlow, setWorkspaceFlow] = useState<'register' | 'login'>('register');
+  const [workspaceStatus, setWorkspaceStatus] = useState<'checking' | 'registering' | 'ready' | 'error'>(
+    typeof window === 'undefined' ? 'ready' : savedWorkspace ? 'checking' : 'registering',
+  );
   const [sites, setSites] = useState<Site[]>([]);
   const [consultations, setConsultations] = useState<Consultation[]>([]);
   const [selectedSites, setSelectedSites] = useState<string[]>([]);
@@ -99,6 +125,12 @@ export function Dashboard() {
     ...availableMergeFiles.filter(filename => !mergeOrder.includes(filename)),
   ];
 
+  function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    if (workspaceId) headers.set('X-Workspace-ID', workspaceId);
+    return fetch(input, { ...init, headers });
+  }
+
   useEffect(() => {
     setSelectedSites(current => current.filter(siteCode => {
       const site = sites.find(item => item.codigo === siteCode);
@@ -107,9 +139,10 @@ export function Dashboard() {
   }, [documentType, sites]);
 
   async function loadData() {
+    if (!workspaceId || workspaceStatus !== 'ready') return;
     const [catalogResponse, consultationsResponse] = await Promise.all([
       fetch('/api/v1/sites/catalogo'),
-      fetch('/api/v1/consultas'),
+      apiFetch('/api/v1/consultas'),
     ]);
     if (!catalogResponse.ok || !consultationsResponse.ok) {
       throw new Error('Não foi possível carregar os dados locais.');
@@ -121,13 +154,76 @@ export function Dashboard() {
   }
 
   useEffect(() => {
-    loadData().catch(error => setNotice(error.message));
-  }, []);
+    if (!workspaceId) {
+      setWorkspaceStatus('registering');
+      return;
+    }
+    if (workspaceStatus !== 'checking') return;
+    fetch('/api/v1/workspaces/me', { headers: { 'X-Workspace-ID': workspaceId } })
+      .then(async response => {
+        if (response.ok) {
+          const payload = await response.json() as { nome: string };
+          setWorkspaceName(payload.nome);
+          setWorkspaceStatus('ready');
+          return;
+        }
+        if (response.status !== 401) throw new Error('Não foi possível validar este espaço de trabalho.');
+        window.localStorage.removeItem(workspaceStorageKey);
+        setSavedWorkspace(null);
+        setWorkspaceId('');
+        setWorkspaceName('');
+        setWorkspaceStatus('registering');
+      })
+      .catch(error => {
+        setNotice(error instanceof Error ? error.message : 'Não foi possível conectar ao SIGi.');
+        setWorkspaceStatus('error');
+      });
+  }, [workspaceId, workspaceStatus]);
 
   useEffect(() => {
+    if (workspaceStatus !== 'ready') return;
+    loadData().catch(error => setNotice(error.message));
     const poll = window.setInterval(() => loadData().catch(() => undefined), 2000);
     return () => window.clearInterval(poll);
-  }, []);
+  }, [workspaceId, workspaceStatus]);
+
+  async function registerWorkspace(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      const response = await fetch(
+        workspaceFlow === 'login' ? '/api/v1/workspaces/login' : '/api/v1/workspaces',
+        {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nome: workspaceNameInput }),
+        },
+      );
+      const payload = await response.json() as { workspace_id?: string; nome?: string; detail?: string };
+      if (!response.ok) throw new Error(payload.detail || 'Não foi possível acessar o espaço de trabalho.');
+      const identity = { id: payload.workspace_id!, name: payload.nome! };
+      window.localStorage.setItem(workspaceStorageKey, JSON.stringify(identity));
+      setSavedWorkspace(identity);
+      setWorkspaceId(identity.id);
+      setWorkspaceName(identity.name);
+      setWorkspaceNameInput('');
+      setWorkspaceStatus('ready');
+      setNotice('');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Não foi possível criar o espaço de trabalho.');
+    }
+  }
+
+  function forgetWorkspace() {
+    window.localStorage.removeItem(workspaceStorageKey);
+    setSavedWorkspace(null);
+    setWorkspaceId('');
+    setWorkspaceName('');
+    setConsultations([]);
+    setActiveConsultationIds([]);
+    setActiveConsultationId('');
+    setCaptchaPrompts([]);
+    setWorkspaceStatus('registering');
+  }
 
   useEffect(() => {
     setMergeOrder(current => [
@@ -140,7 +236,10 @@ export function Dashboard() {
     if (!activeConsultationIds.length) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const sockets = activeConsultationIds.map(consultationId => {
-      const socket = new WebSocket(`${protocol}//${window.location.host}/api/v1/consultas/${consultationId}/stream`);
+      const socket = new WebSocket(
+        `${protocol}//${window.location.host}/api/v1/consultas/${consultationId}/stream`,
+        [`sigi.workspace.${workspaceId}`],
+      );
       socket.onmessage = event => {
         const message = JSON.parse(event.data);
         if (message.evento === 'captcha_necessario') {
@@ -159,7 +258,7 @@ export function Dashboard() {
     return () => {
       sockets.forEach(socket => socket.close());
     };
-  }, [activeConsultationIds]);
+  }, [activeConsultationIds, workspaceId]);
 
   async function startConsultation(siteCodes: string[]) {
     if (!document.trim()) {
@@ -175,7 +274,7 @@ export function Dashboard() {
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
-      const response = await fetch('/api/v1/consultas', {
+      const response = await apiFetch('/api/v1/consultas', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -219,7 +318,7 @@ export function Dashboard() {
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
-      const response = await fetch('/api/v1/consultas/manual', {
+      const response = await apiFetch('/api/v1/consultas/manual', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -236,7 +335,7 @@ export function Dashboard() {
       setActiveConsultationId(payload.consulta_id);
       setActiveSessionDocumentKey(documentKey);
       await loadData();
-      setNotice(`Portal aberto. Salve ${payload.nome_pdf} na pasta da sessão exibida no card.`);
+      setNotice(`Portal aberto. Salve ${payload.nome_pdf} no seu computador e envie-o pelo histórico desta consulta.`);
     } catch (error) {
       portalTab.close();
       setNotice(error instanceof Error ? error.message : 'Erro ao abrir o portal oficial.');
@@ -252,13 +351,13 @@ export function Dashboard() {
       return;
     }
     try {
-      const response = await fetch(`/api/v1/consultas/${consultationId}/sites/simples_nacional/manual`, { method: 'POST' });
+      const response = await apiFetch(`/api/v1/consultas/${consultationId}/sites/simples_nacional/manual`, { method: 'POST' });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || 'Não foi possível abrir a contingência manual.');
       portalTab.location.href = payload.url || site.url;
       setActiveConsultationId(consultationId);
       await loadData();
-      setNotice(`Portal aberto na mesma sessão. Salve ${payload.nome_pdf} na pasta da sessão exibida no card.`);
+      setNotice(`Portal aberto. Salve ${payload.nome_pdf} no seu computador e envie-o pelo histórico desta consulta.`);
     } catch (error) {
       portalTab.close();
       setNotice(error instanceof Error ? error.message : 'Erro ao abrir o portal Simples Nacional.');
@@ -280,23 +379,39 @@ export function Dashboard() {
     setSelectedSites(selectedSites.length === selectableSites.length ? [] : selectableSites.map(site => site.codigo));
   }
 
-  async function openConsultationFolder(consultationId: string) {
+  async function downloadConsultationZip(consultationId: string) {
     try {
-      const response = await fetch(`/api/v1/consultas/${consultationId}/abrir-pasta`, { method: 'POST' });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || 'Não foi possível abrir a pasta.');
-      setNotice('Pasta da consulta aberta no Explorer.');
+      const response = await apiFetch(`/api/v1/consultas/${consultationId}/download.zip`);
+      if (!response.ok) {
+        const payload = await response.json();
+        throw new Error(payload.detail || 'Não foi possível baixar os PDFs.');
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = `certidoes_${consultationId.slice(0, 8)}.zip`;
+      window.document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice('ZIP baixado no computador deste navegador.');
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Erro ao abrir a pasta da consulta.');
+      setNotice(error instanceof Error ? error.message : 'Erro ao baixar os PDFs.');
     }
   }
 
-  async function copySessionFolder(path: string) {
+  async function uploadManualPdf(consultationId: string, siteCode: string, file: File) {
     try {
-      await navigator.clipboard.writeText(path);
-      setNotice('Caminho da pasta copiado. Selecione-o na janela “Salvar como” do portal oficial.');
-    } catch {
-      setNotice(`Pasta da sessão: ${path}`);
+      const response = await apiFetch(
+        `/api/v1/consultas/${consultationId}/sites/${siteCode}/upload`,
+        { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file },
+      );
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || 'Não foi possível validar o PDF enviado.');
+      setNotice(`${payload.arquivo} validado e adicionado. Baixe o ZIP para salvá-lo neste computador.`);
+      await loadData();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Erro ao enviar o PDF.');
     }
   }
 
@@ -304,7 +419,7 @@ export function Dashboard() {
     event.preventDefault();
     if (!captcha) return;
     try {
-      const response = await fetch(`/api/v1/consultas/${captcha.consulta_id}/captcha/${captcha.captcha_id}`, {
+      const response = await apiFetch(`/api/v1/consultas/${captcha.consulta_id}/captcha/${captcha.captcha_id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ resposta: 'concluido' }),
@@ -324,7 +439,7 @@ export function Dashboard() {
     if (!currentSession || orderedMergeFiles.length < 2 || merging) return;
     setMerging(true);
     try {
-      const response = await fetch(`/api/v1/consultas/${currentSession.id}/pdf/unir`, {
+      const response = await apiFetch(`/api/v1/consultas/${currentSession.id}/pdf/unir`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ arquivos: orderedMergeFiles }),
@@ -341,7 +456,7 @@ export function Dashboard() {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      setNotice('PDFs unidos na ordem exibida. O documento também foi salvo na pasta da sessão.');
+      setNotice('PDFs unidos na ordem exibida e baixados neste computador.');
       await loadData();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Erro ao unir PDFs.');
@@ -356,16 +471,58 @@ export function Dashboard() {
     setDraggedPdf(null);
   }
 
+  if (workspaceStatus === 'checking') {
+    return <main className="workspace-onboarding"><section className="panel"><h1>Conectando ao SIGi Certidões…</h1></section></main>;
+  }
+  if (workspaceStatus === 'error') {
+    return <main className="workspace-onboarding"><section className="panel">
+      <h1>Não foi possível conectar</h1>
+      <p role="status">{notice}</p>
+      <button className="primary" type="button" onClick={() => setWorkspaceStatus('checking')}>Tentar novamente</button>
+    </section></main>;
+  }
+  if (workspaceStatus === 'registering') {
+    return <main className="workspace-onboarding"><section className="panel" aria-labelledby="workspace-title">
+      <div className="panel-body">
+        <img className="workspace-logo" src={sigiLogo} alt="SIGi Certidões" />
+        <h1 id="workspace-title">{workspaceFlow === 'login' ? 'Entrar no espaço existente' : 'Criar seu espaço de trabalho'}</h1>
+        <p>{workspaceFlow === 'login'
+          ? 'Informe exatamente o nome usado no cadastro para acessar o histórico e os arquivos desse espaço.'
+          : 'Escolha um nome para identificar seu painel. O navegador guardará um identificador para reabrir este espaço nas próximas visitas.'}</p>
+        <form onSubmit={event => void registerWorkspace(event)}>
+          <div className="field">
+            <label htmlFor="workspace-name">Nome cadastrado</label>
+            <input id="workspace-name" value={workspaceNameInput} onChange={event => setWorkspaceNameInput(event.target.value)} maxLength={40} required autoComplete="nickname" />
+          </div>
+          {notice && <div className="notice" role="status">{notice}</div>}
+          <button className="primary" type="submit">{workspaceFlow === 'login' ? 'Entrar' : 'Criar espaço'}</button>
+        </form>
+        <p className="field-hint">O nome é a única forma de entrada neste espaço: qualquer pessoa que o conheça pode acessar o histórico e os arquivos. Não use dados sensíveis se isso não for adequado.</p>
+        <button
+          className="text-button"
+          type="button"
+          onClick={() => {
+            setWorkspaceFlow(current => current === 'register' ? 'login' : 'register');
+            setWorkspaceNameInput('');
+            setNotice('');
+          }}
+        >
+          {workspaceFlow === 'login' ? 'Criar um novo espaço' : 'Já tem cadastro? Entrar com nome'}
+        </button>
+      </div>
+    </section></main>;
+  }
+
   return (
     <>
       <header className="topbar">
         <a className="brand" href="/" aria-label="SIGi início">
-          <span className="brand-wordmark" aria-hidden="true">SIG<span className="brand-i">i</span></span>
-          <span className="brand-copy"><small>Sistema Inteligente de Gestão Integrada</small></span>
+          <img className="brand-logo" src={sigiLogo} alt="SIGi Certidões — Sistema Inteligente de Gestão Integrada" />
         </a>
         <div className="top-actions">
-          <span className="environment"><i className="dot" /> Automação local · Playwright</span>
-          <span className="avatar" aria-label="Usuário local">LO</span>
+          <span className="environment"><i className="dot" /> SIGi Certidões · espaço individual</span>
+          <span className="avatar" aria-label={`Usuário ${workspaceName}`}>{workspaceName.slice(0, 2).toUpperCase()}</span>
+          <button className="text-button" type="button" onClick={forgetWorkspace}>Trocar usuário</button>
         </div>
       </header>
       <main className="layout">
@@ -456,7 +613,7 @@ export function Dashboard() {
                 <div className="portal-details">
                   <strong>{site.nome}</strong>
                   <span className="site-org">{site.orgao}</span>
-                  <span className="portal-meta">Autentique no portal e salve o PDF na pasta da sessão como {manualPdfNames[site.codigo]}.</span>
+                  <span className="portal-meta">Autentique e baixe {manualPdfNames[site.codigo]} no seu computador; depois envie o PDF pelo histórico.</span>
                 </div>
                 <div className="portal-actions">
                   <button className="primary small-button" type="button" disabled={Boolean(busySite)} onClick={() => void openManualPortal(site)}>Abrir SICAF</button>
@@ -465,7 +622,7 @@ export function Dashboard() {
             </section>)}
             {manualCaptchaSites.length > 0 && <section className="panel manual-captcha-panel" aria-labelledby="manual-captcha-title">
               <div className="panel-head manual-captcha-head">
-                <div><h2 id="manual-captcha-title">Portais com CAPTCHA — emissão manual</h2><p>O SIGi não automatiza esses portais. Abra o site, conclua a emissão e salve o PDF na pasta da sessão.</p></div>
+                <div><h2 id="manual-captcha-title">Portais com CAPTCHA — emissão manual</h2><p>O SIGi não automatiza esses portais. Abra o site, emita e baixe o PDF no seu computador; depois envie-o pelo histórico.</p></div>
                 <span className="manual-badge">100% manual</span>
               </div>
               <div className="portal-list">
@@ -488,7 +645,7 @@ export function Dashboard() {
                 {!consultations.length && <div className="recent-empty">Nenhuma consulta iniciada ainda.</div>}
                 {consultations.map(consultation => (
                   <article className="recent-item" key={consultation.id}>
-                    <div className="recent-top"><div><div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}</div><div className="recent-time">{new Date(consultation.iniciado_em).toLocaleString('pt-BR')} · {consultation.status}</div></div>{consultation.pasta_disponivel && <button className="text-button" type="button" onClick={() => void openConsultationFolder(consultation.id)}>Abrir pasta</button>}</div>
+                    <div className="recent-top"><div><div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}</div><div className="recent-time">{new Date(consultation.iniciado_em).toLocaleString('pt-BR')} · {consultation.status}</div></div>{consultation.arquivos_pdf.some(file => file.valido) && <button className="text-button" type="button" onClick={() => void downloadConsultationZip(consultation.id)}>Baixar ZIP</button>}</div>
                     {consultation.sites.map(site => {
                       const manualSimpleFallback = site.codigo === 'simples_nacional' && site.status === 'erro';
                       const simplePortal = manualSimpleFallback ? sites.find(item => item.codigo === site.codigo) : undefined;
@@ -498,6 +655,19 @@ export function Dashboard() {
                         {site.resultado?.detalhe && <span className="recent-time">{site.resultado.detalhe}</span>}
                         {site.resultado?.pdf_sha256 && <span className="recent-time">SHA-256: {site.resultado.pdf_sha256}</span>}
                         {site.resultado?.erro && <span className="site-error">{site.resultado.erro}</span>}
+                        {manualPdfNames[site.codigo] && site.status === 'aguardando_manual' && <label className="text-button manual-upload">
+                          Enviar {manualPdfNames[site.codigo]}
+                          <input
+                            type="file"
+                            accept="application/pdf,.pdf"
+                            aria-label={`Enviar ${manualPdfNames[site.codigo]}`}
+                            onChange={event => {
+                              const file = event.target.files?.[0];
+                              if (file) void uploadManualPdf(consultation.id, site.codigo, file);
+                              event.target.value = '';
+                            }}
+                          />
+                        </label>}
                         {simplePortal && <button className="text-button" type="button" onClick={() => void continueSimpleManually(consultation.id, simplePortal)}>Continuar manualmente nesta sessão</button>}
                       </div>;
                     })}
@@ -508,26 +678,15 @@ export function Dashboard() {
           </div>
         </section>
         <aside className="sidebar" aria-label="Informações">
-          <h2 className="side-label">Antes de emitir</h2>
-          <div className="side-callout"><strong>Seleção de certidões</strong><p>Marque uma ou mais certidões e clique em “Consultar selecionadas”. Para executar apenas uma, use “Consultar” na linha correspondente.</p></div>
-          <div className="side-callout"><strong>Automático e manual</strong><p>As cinco certidões automatizadas rodam em segundo plano, sem exibir cliques ou janelas do navegador. CNDT, CGU e Comprovante CNPJ são manuais por CAPTCHA; o SICAF fica separado por exigir certificado/token. Abra cada portal e salve o PDF na pasta da sessão.</p></div>
-          <div className="side-callout"><strong>Arquivos da consulta</strong><p>Os PDFs válidos ficam juntos na pasta Downloads da consulta. Use “Abrir pasta” no histórico. Uma consulta só aparece como sucesso depois que o PDF é baixado e validado.</p></div>
           <section className="side-callout session-files" aria-live="polite" aria-labelledby="session-files-title">
-            <strong id="session-files-title">Pasta da sessão</strong>
-            {!currentSession && <p>Inicie uma consulta para criar a pasta e acompanhar os PDFs.</p>}
+            <strong id="session-files-title">Arquivos da consulta</strong>
+            {!currentSession && <p>Inicie uma consulta para acompanhar os PDFs.</p>}
             {currentSession && <>
-              <p>Esta pasta da consulta ativa permanece selecionada enquanto você emite e baixa os documentos. Nos portais manuais, escolha-a na janela “Salvar como” e use o nome abaixo; não é criada outra pasta ao abrir mais um portal da mesma consulta.</p>
+              <p>Os documentos são organizados por consulta no servidor. Baixe o ZIP para gravá-los no computador que está usando este painel.</p>
               <ul className="session-file-list">{currentSession.sites.filter(site => manualPdfNames[site.codigo]).map(site => <li key={site.codigo}>
                 <span className="session-file-valid" aria-hidden="true">↓</span>
                 <span className="session-file-name">{site.codigo}: {manualPdfNames[site.codigo]}</span>
               </li>)}</ul>
-              {currentSession.pasta_destino && <>
-                <code className="session-folder-path">{currentSession.pasta_destino}</code>
-                <div className="session-folder-actions">
-                  <button className="text-button" type="button" onClick={() => void copySessionFolder(currentSession.pasta_destino!)}>Copiar caminho</button>
-                  <button className="text-button" type="button" onClick={() => void openConsultationFolder(currentSession.id)}>Abrir pasta</button>
-                </div>
-              </>}
               {currentSession.arquivos_pdf.length > 0
                 ? <ul className="session-file-list">{currentSession.arquivos_pdf.map(file => <li key={file.nome}>
                   <span className={file.valido ? 'session-file-valid' : 'session-file-invalid'} aria-hidden="true">{file.valido ? '✓' : '!'}</span>
@@ -561,11 +720,12 @@ export function Dashboard() {
                   {merging ? 'Unindo PDFs…' : 'Unir e baixar PDF único'}
                 </button>
               </section>
+              <button className="primary small-button" type="button" disabled={!currentSession.arquivos_pdf.some(file => file.valido)} onClick={() => void downloadConsultationZip(currentSession.id)}>Baixar ZIP para este computador</button>
             </>}
           </section>
         </aside>
       </main>
-      <footer className="footer">SIGi · execução local · o identificador completo permanece somente em memória durante a consulta.</footer>
+      <footer className="footer">SIGi Certidões · o CPF/CNPJ completo não é persistido no banco; arquivos e histórico são separados por espaço de trabalho.</footer>
       {captcha && <div className="modal-backdrop"><form className="captcha-modal" role="dialog" aria-modal="true" aria-labelledby="captcha-title" onSubmit={event => void resolveCaptcha(event)}><h2 id="captcha-title">{captcha.tipo === 'token' ? 'Autenticação necessária' : 'CAPTCHA necessário'} · {captcha.site_codigo}{captchaPrompts.length > 1 ? ` · ${captchaPrompts.length} pendentes` : ''}</h2><p>{captcha.mensagem || (captcha.tipo === 'token' ? 'Autentique com seu certificado digital/token na aba do SICAF e navegue até a certidão oficial que deseja imprimir. Confirme aqui quando a página da certidão estiver pronta.' : 'Resolva o desafio diretamente na aba oficial do portal aberta no navegador. Depois volte aqui e confirme. Não copie, envie ou automatize respostas/tokens do CAPTCHA.')}</p><div className="modal-actions"><button className="primary" type="submit">{captcha.tipo === 'token' ? 'Certidão pronta' : captcha.site_codigo === 'cndt' ? 'Já emiti no portal' : 'Já resolvi'}</button></div></form></div>}
     </>
   );

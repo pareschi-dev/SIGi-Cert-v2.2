@@ -378,8 +378,8 @@ def test_fgts_enters_digits_and_prints_certificate_to_pdf(monkeypatch, tmp_path)
     ]
     assert result["pdf_path"].endswith("fgts_crf.pdf")
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
-    assert manager.launch_calls == [{"headless": True}]
-    assert manager.cdp_urls == []
+    assert manager.launch_calls == []
+    assert manager.cdp_urls == ["http://127.0.0.1:9222"]
     assert captcha_calls == []
 
 
@@ -847,6 +847,65 @@ def test_receita_cnpj_retries_transient_error_023_and_downloads_pdf(monkeypatch,
     ]
     assert any("tentativa 2/3" in (status[2] or "") for status in statuses)
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+    assert manager.launch_calls == []
+    assert manager.cdp_urls == ["http://127.0.0.1:9222"]
+
+
+def test_receita_cnpj_visible_macro_waits_for_operator_captcha(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    manager = FakePlaywrightManager(flow)
+    page = manager.browser.page
+    captcha_selector = flow["captcha_recaptcha"][0]
+    page.visible_selectors.add(captcha_selector)
+    captcha_calls = []
+    statuses = []
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    def operator_resolves_captcha(site, kind, image, selector):
+        captcha_calls.append((site, kind, image, selector))
+        return "concluido"
+
+    def resolve_in_browser(_page, site, _flow, captcha, handler):
+        handler(site, captcha[0], None, None)
+        page.visible_selectors.discard(captcha_selector)
+
+    monkeypatch.setattr("certhub.site_automation._handle_human_captcha", resolve_in_browser)
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: statuses.append(args),
+        operator_resolves_captcha,
+        tmp_path,
+    )
+
+    assert captcha_calls == [("receita_inss_cnpj", "recaptcha", None, None)]
+    assert any(status[1] == "aguardando_captcha" for status in statuses)
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+    assert manager.cdp_urls == ["http://127.0.0.1:9222"]
+
+
+def test_receita_cnpj_ignores_passive_hcaptcha_frame_without_visible_challenge(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    manager = FakePlaywrightManager(flow)
+    manager.browser.page.frames = [
+        SimpleNamespace(url="https://newassets.hcaptcha.com/captcha.html")
+    ]
+    statuses = []
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: statuses.append(args),
+        lambda *args: pytest.fail("A passive hCaptcha frame must not prompt the operator."),
+        tmp_path,
+    )
+
+    assert not any(status[1] == "aguardando_captcha" for status in statuses)
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 
 def test_receita_cnpj_detects_recaptcha():
@@ -930,15 +989,15 @@ def test_waits_for_dynamic_receita_cnpj_field():
 
 def test_all_ten_catalog_flows_are_registered_with_the_required_modes():
     expected_modes = {
-        "receita_inss_cnpj": "INTERNO",
+        "receita_inss_cnpj": "VISÍVEL",
         "receita_inss_cpf": "INTERNO",
-        "fgts": "INTERNO",
+        "fgts": "VISÍVEL",
         "cndt": "VISÍVEL/CAPTCHA",
         "inelegibilidade_cnj": "INTERNO",
         "ceis_cgu": "VISÍVEL/CAPTCHA",
         "cartao_cnpj": "VISÍVEL/CAPTCHA",
         "tcu_inidoneos": "INTERNO",
-        "simples_nacional": "INTERNO",
+        "simples_nacional": "VISÍVEL",
         "sicaf": "TOKEN",
     }
 
@@ -1213,6 +1272,47 @@ def test_simples_nacional_reports_invisible_hcaptcha_frame_after_submit(tmp_path
 
     assert page.clicked == ["button.consultar"]
     assert not (tmp_path / "simples_nacional.pdf").exists()
+
+
+def test_simples_nacional_visible_mode_waits_for_operator_hcaptcha(monkeypatch, tmp_path):
+    flow = {
+        "execution_mode": "VISÍVEL",
+        "document": ["input.cnpj"],
+        "submit": ["button.consultar"],
+        "result_notice": ["text=Situação Atual"],
+        "captcha_hcaptcha": ["iframe[title*='hCaptcha' i]"],
+        "more_info": [],
+        "generate_pdf": [],
+        "result_timeout_ms": 20,
+        "fake_hcaptcha_after_submit": True,
+    }
+    page = FakePage(flow)
+    page.waits = 1
+    status_events = []
+    captcha_calls = []
+
+    def operator_resolves_captcha(site, kind, image, selector):
+        captcha_calls.append((site, kind, image, selector))
+        page.visible_selectors.add(flow["result_notice"][0])
+        return "concluido"
+
+    monkeypatch.setattr(
+        "certhub.site_automation._handle_human_captcha",
+        lambda _page, site, _flow, captcha, handler: handler(site, captcha[0], None, None),
+    )
+
+    _run_simples_nacional_macro(
+        page,
+        flow,
+        "08037769000196",
+        tmp_path / "simples_nacional.pdf",
+        lambda *args: status_events.append(args),
+        operator_resolves_captcha,
+    )
+
+    assert captcha_calls == [("simples_nacional", "hcaptcha", None, None)]
+    assert any(event[1] == "aguardando_captcha" for event in status_events)
+    assert (tmp_path / "simples_nacional.pdf").read_bytes().startswith(b"%PDF-")
 
 
 def test_simples_nacional_uses_current_portal_result_and_pdf_ids():
