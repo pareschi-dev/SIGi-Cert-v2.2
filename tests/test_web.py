@@ -1,8 +1,10 @@
+import json
 import sqlite3
 import threading
 import zipfile
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -258,6 +260,105 @@ def test_consultation_mirrors_pdfs_saved_manually_into_session_folder(monkeypatc
     assert files["incompleto.pdf"]["valido"] is False
 
 
+def test_consultation_accepts_and_deletes_uploaded_pdf(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: None)
+    client = TestClient(app)
+    created = client.post("/api/v1/consultas", json={
+        "documento": "12.345.678/0001-95",
+        "tipo": "CNPJ",
+        "sites": ["inelegibilidade_cnj"],
+    })
+    consultation_id = created.json()["consulta_id"]
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    contents = BytesIO()
+    writer.write(contents)
+    writer.close()
+
+    filenames = [
+        "certidao_26459574000116.pdf",
+        "download.pdf",
+        "Certidão Negativa (1).pdf",
+    ]
+    for filename in filenames:
+        uploaded = client.post(
+            f"/api/v1/consultas/{consultation_id}/pdf",
+            params={"filename": filename},
+            headers={"Content-Type": "application/pdf"},
+            content=contents.getvalue(),
+        )
+        assert uploaded.status_code == 200, uploaded.json()
+        assert uploaded.json()["arquivo"] == filename
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+    assert all(
+        any(file["nome"] == filename and file["valido"] for file in consultation["arquivos_pdf"])
+        for filename in filenames
+    )
+    duplicate = client.post(
+        f"/api/v1/consultas/{consultation_id}/pdf",
+        params={"filename": "CERTIDAO_26459574000116.PDF"},
+        headers={"Content-Type": "application/pdf"},
+        content=contents.getvalue(),
+    )
+    assert duplicate.status_code == 409
+    invalid_name = client.post(
+        f"/api/v1/consultas/{consultation_id}/pdf",
+        params={"filename": "..\\fora.pdf"},
+        headers={"Content-Type": "application/pdf"},
+        content=contents.getvalue(),
+    )
+    assert invalid_name.status_code == 422
+
+    deleted = client.delete(
+        f"/api/v1/consultas/{consultation_id}/arquivos/{quote(filenames[2])}"
+    )
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"status": "excluido", "arquivo": filenames[2]}
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+    assert all(file["nome"] != filenames[2] for file in consultation["arquivos_pdf"])
+
+
+def test_deleting_a_successful_certificate_updates_its_portal_status(monkeypatch, tmp_path):
+    database = tmp_path / "consultas.sqlite3"
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(database))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: None)
+    client = TestClient(app)
+    created = client.post("/api/v1/consultas", json={
+        "documento": "12.345.678/0001-95",
+        "tipo": "CNPJ",
+        "sites": ["inelegibilidade_cnj"],
+    })
+    consultation_id = created.json()["consulta_id"]
+    consultation_folder = Path(created.json()["pasta_destino"])
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    with (consultation_folder / "cnj_improbidade.pdf").open("wb") as output:
+        writer.write(output)
+    writer.close()
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE consulta_sites SET status = 'sucesso', resultado = ? WHERE consulta_id = ?",
+            (json.dumps({"arquivo": "cnj_improbidade.pdf"}), consultation_id),
+        )
+        connection.execute(
+            "UPDATE consultas SET status = 'concluida' WHERE id = ?", (consultation_id,)
+        )
+
+    deleted = client.delete(
+        f"/api/v1/consultas/{consultation_id}/arquivos/cnj_improbidade.pdf"
+    )
+
+    assert deleted.status_code == 200
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+    assert consultation["status"] == "erro"
+    assert consultation["sites"][0]["status"] == "erro"
+    assert consultation["sites"][0]["resultado"]["erro"] == "PDF removido pelo operador."
+
+
 def test_merge_consultation_pdfs_uses_requested_order_and_stays_in_session_folder(monkeypatch, tmp_path):
     output_root = tmp_path / "downloads"
     monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
@@ -442,6 +543,41 @@ def test_receita_cpf_birth_date_is_passed_transiently_not_persisted(monkeypatch,
         stored_text += " ".join(row[0] for row in connection.execute("SELECT payload FROM consulta_eventos"))
     assert "2000-01-02" not in stored_text
     assert "52998224725" not in stored_text
+
+
+def test_receita_cnpj_web_consultation_enables_operator_assisted_macro(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    captured = {}
+
+    def fake_run_site(
+        consultation_id,
+        site_code,
+        document,
+        on_status,
+        on_captcha,
+        target_root,
+        additional_data=None,
+        **kwargs,
+    ):
+        captured.update(site=site_code, additional_data=additional_data)
+        return {"site_codigo": site_code, "pdf_sha256": "a" * 64}
+
+    monkeypatch.setattr(web_module, "run_site", fake_run_site)
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda function, *args: function(*args))
+    client = TestClient(app)
+
+    response = client.post("/api/v1/consultas", json={
+        "documento": "12.345.678/0001-95",
+        "tipo": "CNPJ",
+        "sites": ["receita_inss_cnpj"],
+    })
+
+    assert response.status_code == 202
+    assert captured == {
+        "site": "receita_inss_cnpj",
+        "additional_data": {"data_nascimento": None, "tipo": "CNPJ", "operator_assisted": True},
+    }
 
 
 def test_accepts_formatted_cnpj_with_surrounding_spaces(monkeypatch, tmp_path):
@@ -670,6 +806,7 @@ def test_workspace_names_are_unique_and_consultation_files_are_isolated(monkeypa
         },
     )
     consultation_id = started.json()["consulta_id"]
+    assert Path(started.json()["pasta_destino"]).parent == output_root / first.json()["workspace_id"]
     assert client.get("/api/v1/workspaces/me", headers=ana_headers).json()["nome"] == "Ana"
     assert client.get("/api/v1/consultas", headers=bruno_headers).json() == {"consultas": []}
     assert client.get(f"/api/v1/consultas/{consultation_id}", headers=bruno_headers).status_code == 404

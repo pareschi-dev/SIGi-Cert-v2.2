@@ -48,19 +48,36 @@ SITE_FLOWS = {
             "url": "https://www3.comprasnet.gov.br/sicaf-web/index.jsf",
     },
     "receita_inss_cnpj": {
-        "execution_mode": "INTERNO",
+        "execution_mode": "VISÍVEL",
         "file_id": "receita_cnpj",
         "url": "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cnpj#",
         "document": ["input[placeholder*='CNPJ' i]", "input[name='niContribuinte']"],
         "consult": ["button:has-text('Consultar Certidão')"],
         "query_url": "/cnpj/consultar",
         "query_results_url": "/cnpj/consultar/resultado",
+        "query_form_start_date": [
+            "input[name*='dataInicial' i]",
+            "input[id*='dataInicial' i]",
+            "input[placeholder*='Data Inicial' i]",
+            "input[aria-label*='Data Inicial' i]",
+            "text=Data Inicial",
+        ],
+        "query_form_end_date": [
+            "input[name*='dataFinal' i]",
+            "input[id*='dataFinal' i]",
+            "input[placeholder*='Data Final' i]",
+            "input[aria-label*='Data Final' i]",
+            "text=Data Final",
+        ],
         "query_error": [
             "text=Não foi possível concluir a ação",
             "text=023 -",
         ],
+        "query_feedback": ["[role='alert']", "[aria-live='assertive']", ".br-message"],
         "query_023_retries": 2,
         "query_023_retry_delay_ms": 60000,
+        "query_try_again_retries": 1,
+        "query_try_again_retry_delay_ms": 60000,
         "latest_second_copy": [
             "datatable-body-row:first-child button[title='Segunda via']",
             "table tbody tr:first-child button[title='Segunda via']",
@@ -166,7 +183,19 @@ SITE_FLOWS = {
         "submit": ["input[value='Consultar']", "button:has-text('Consultar')"],
         "result_notice": ["#btnMaisInfo", "#GerarPDF", "text=Situação Atual"],
         "more_info": ["#btnMaisInfo", "button:has-text('Mais informações')", "a:has-text('Mais informações')"],
+        "more_info_loading": [
+            "#btnMaisInfo ~ .fa-spin",
+            "#btnMaisInfo + .fa-spin",
+            ".fa-spin:visible",
+            ".fa-spinner:visible",
+            ".glyphicon-refresh:visible",
+            ".spinner-border:visible",
+            "[role='progressbar']:visible",
+            "[aria-busy='true']:visible",
+        ],
         "generate_pdf": ["#GerarPDF", "button:has-text('Gerar PDF')", "a:has-text('Gerar PDF')"],
+        "more_info_min_wait_ms": 3000,
+        "more_info_timeout_ms": 30000,
         "captcha_hcaptcha": ["iframe[title*='hCaptcha' i]", "iframe[src*='hcaptcha' i]"],
     },
 }
@@ -253,6 +282,12 @@ StatusHandler = Callable[[str, str, str | None], None]
 
 class SiteAutomationError(RuntimeError):
     pass
+
+
+class _RetryableReceitaQueryError(SiteAutomationError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _safe_error_detail(error: Exception) -> str:
@@ -546,18 +581,31 @@ def _prepare_site_entry(page, flow: dict) -> None:
         page.wait_for_timeout(250)
 
 
-def _dismiss_cookie_consent(page) -> None:
+def _dismiss_cookie_consent(page, timeout_ms: int = 0) -> None:
+    selectors = [
+        "[role='dialog'] button:has-text('Aceitar')",
+        "[role='dialog'] a:has-text('Aceitar')",
+        "button:has-text('Aceitar cookies')",
+        "a:has-text('Aceitar cookies')",
+    ]
+    if timeout_ms:
+        selector_group = ", ".join(selectors)
+        try:
+            page.locator(selector_group).wait_for(state="visible", timeout=timeout_ms)
+        except PlaywrightTimeoutError:
+            pass
     consent = _visible_locator(
         page,
-        [
-            "[role='dialog'] button:has-text('Aceitar')",
-            "[role='dialog'] a:has-text('Aceitar')",
-            "button:has-text('Aceitar cookies')",
-            "a:has-text('Aceitar cookies')",
-        ],
+        selectors,
     )
     if consent is not None:
         consent.click()
+
+
+def _route_matches_url_fragment(url: str, fragment: str) -> bool:
+    route = url.split("#", 1)[-1].split("?", 1)[0].rstrip("/")
+    expected = fragment.split("?", 1)[0].rstrip("/")
+    return bool(expected) and route.endswith(expected)
 
 
 def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
@@ -824,106 +872,234 @@ def _run_receita_cnpj_macro(
     target: Path,
     on_status: StatusHandler | None = None,
     on_captcha: CaptchaHandler | None = None,
+    operator_assisted: bool = False,
 ) -> None:
     """Run the Receita CNPJ query flow without falling through to a different issuance path."""
     captcha_handled = False
 
-    def wait_for_url(page, fragment: str, timeout_ms: int, timeout_message: str) -> None:
+    def query_date_form_is_visible(page) -> bool:
+        start_date = _visible_locator(page, flow.get("query_form_start_date", []))
+        end_date = _visible_locator(page, flow.get("query_form_end_date", []))
+        return start_date is not None and end_date is not None
+
+    def wait_for_query_stage(
+        page,
+        fragment: str,
+        timeout_ms: int,
+        timeout_message: str,
+        stage_is_visible,
+    ) -> None:
         nonlocal captcha_handled
+
+        def retryable_portal_error(message: str) -> _RetryableReceitaQueryError | None:
+            normalized_message = message.casefold()
+            if "023" not in normalized_message and "please try again" not in normalized_message:
+                return None
+            safe_feedback = _safe_error_detail(RuntimeError(message)).partition(": ")[2]
+            route = str(page.url).split("#", 1)[-1].split("?", 1)[0].rstrip("/")
+            safe_route = _safe_error_detail(RuntimeError(route)).partition(": ")[2]
+            if "023" in normalized_message:
+                return _RetryableReceitaQueryError(
+                    "023",
+                    "Receita CNPJ: portal oficial retornou erro 023. "
+                    f"Mensagem oficial: {safe_feedback}. Nenhum PDF foi emitido.",
+                )
+            return _RetryableReceitaQueryError(
+                "try_again",
+                "Receita CNPJ: o portal oficial solicitou tentar novamente. "
+                f"Mensagem oficial: {safe_feedback}. Rota atual: {safe_route or '(sem rota)'}. "
+                "Nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada.",
+            )
+
         deadline = time.monotonic() + timeout_ms / 1000
+        pending_retryable_error = None
         while time.monotonic() < deadline:
+            _dismiss_cookie_consent(page)
+            if not captcha_handled and on_captcha is not None:
+                captcha_handled = _handle_visible_captcha_if_present(
+                    page, "receita_inss_cnpj", flow, on_status or (lambda *_args: None), on_captcha
+                )
             error_notice = _visible_locator(page, flow.get("query_error", []))
             if error_notice is not None:
                 try:
                     error_text = error_notice.inner_text()
                 except Exception:
                     error_text = ""
-                if "023" in error_text:
-                    raise SiteAutomationError(
-                        "Receita CNPJ: portal oficial retornou erro 023 e informou que não foi possível "
-                        "concluir agora; tente novamente em alguns minutos. Nenhum PDF foi emitido."
-                    )
+                retryable_error = retryable_portal_error(error_text)
+                if retryable_error is not None:
+                    raise retryable_error
                 raise SiteAutomationError(
                     "Receita CNPJ: o portal oficial informou que não foi possível concluir a consulta. "
                     "Nenhum PDF foi emitido."
                 )
-            if not captcha_handled and on_captcha is not None:
-                captcha_handled = _handle_visible_captcha_if_present(
-                    page, "receita_inss_cnpj", flow, on_status or (lambda *_args: None), on_captcha
-                )
-            route = page.url.split("#", 1)[-1].rstrip("#")
-            if route.endswith(fragment):
+            if _route_matches_url_fragment(page.url, fragment) or stage_is_visible(page):
                 return
+            feedback = _visible_locator(page, flow.get("query_feedback", []))
+            if feedback is not None:
+                try:
+                    feedback_text = " ".join(feedback.inner_text().split())
+                except Exception:
+                    feedback_text = ""
+                if feedback_text:
+                    retryable_error = retryable_portal_error(feedback_text)
+                    if retryable_error is not None:
+                        pending_retryable_error = retryable_error
+                        page.wait_for_timeout(250)
+                        continue
+                    safe_feedback = _safe_error_detail(RuntimeError(feedback_text)).partition(": ")[2]
+                    route = str(page.url).split("#", 1)[-1].split("?", 1)[0].rstrip("/")
+                    safe_route = _safe_error_detail(RuntimeError(route)).partition(": ")[2]
+                    raise SiteAutomationError(
+                        "Receita CNPJ: o portal oficial não avançou para /cnpj/consultar. "
+                        f"Mensagem oficial: {safe_feedback}. Rota atual: {safe_route or '(sem rota)'}. "
+                        "Nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada."
+                    )
             page.wait_for_timeout(250)
+        if pending_retryable_error is not None:
+            raise pending_retryable_error
         raise SiteAutomationError(timeout_message)
 
-    retries = max(0, int(flow.get("query_023_retries", 2)))
-    retry_delay_ms = max(0, int(flow.get("query_023_retry_delay_ms", 60000)))
-    attempt = 0
-    while True:
-        if attempt:
-            # O 023 é uma indisponibilidade temporária do serviço, não um seletor
-            # quebrado. Reinicie o fluxo oficial após a pausa, sem gerar emissão
-            # alternativa nem repetir indefinidamente.
-            if on_status is not None:
-                on_status(
-                    "receita_inss_cnpj",
-                    "rodando",
-                    f"Portal Receita retornou erro 023; tentativa {attempt + 1}/{retries + 1} "
-                    f"em {retry_delay_ms * attempt // 1000} segundos.",
-                )
-            page.wait_for_timeout(retry_delay_ms * attempt)
-            page.goto(flow["url"], wait_until="domcontentloaded", timeout=60000)
+    _dismiss_cookie_consent(page, timeout_ms=1500)
+    document_locator = _wait_for_visible_locator(page, flow["document"], timeout_ms=15000)
+    if document_locator is None:
+        raise SiteAutomationError("Receita CNPJ: campo CNPJ não localizado na página de consulta.")
+    _dismiss_cookie_consent(page)
+    document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
 
-        document_locator = _wait_for_visible_locator(page, flow["document"], timeout_ms=15000)
-        if document_locator is None:
-            raise SiteAutomationError("Receita CNPJ: campo CNPJ não localizado na página de consulta.")
-        document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
+    if operator_assisted:
+        page.bring_to_front()
 
-        consult_button = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
-        if consult_button is None:
-            raise SiteAutomationError("Receita CNPJ: botão Consultar Certidão não localizado.")
-        consult_button.click()
-
-        try:
-            wait_for_url(
-                page,
-                flow.get("query_url", "/cnpj/consultar"),
-                timeout_ms=flow.get("query_form_timeout_ms", 30000),
-                timeout_message=(
-                    "Receita CNPJ: após a primeira consulta, o portal não abriu a etapa de consulta "
-                    "(/cnpj/consultar). As datas padrão não foram alteradas e nenhuma emissão alternativa foi iniciada."
-                ),
-            )
-
-            # O portal já carrega Data Inicial/Data Final preenchidas por padrão;
-            # não preencher nem alterar esses campos. Apenas consultar.
-            consult_again = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
-            if consult_again is None:
+        def click_and_wait_for_assisted_stage(
+            fragment: str,
+            timeout_ms: int,
+            timeout_message: str,
+            stage_is_visible,
+            stage_name: str,
+        ) -> None:
+            consult_button = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
+            if consult_button is None:
                 raise SiteAutomationError(
-                    "Receita CNPJ: botão da segunda consulta não localizado na etapa /cnpj/consultar."
+                    f"Receita CNPJ: botão Consultar Certidão não localizado na etapa {stage_name}."
                 )
-            consult_again.click()
+            _dismiss_cookie_consent(page)
+            consult_button.click()
+            try:
+                wait_for_query_stage(
+                    page, fragment, timeout_ms, timeout_message, stage_is_visible
+                )
+            except _RetryableReceitaQueryError as error:
+                raise SiteAutomationError(
+                    f"{error} Repetição automática desativada no modo assistido; "
+                    "nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada."
+                ) from error
 
-            wait_for_url(
-                page,
-                flow.get("query_results_url", "/cnpj/consultar/resultado"),
-                timeout_ms=flow.get("query_results_timeout_ms", 30000),
-                timeout_message=(
-                    "Receita CNPJ: após a segunda consulta, o portal não abriu "
-                    "/cnpj/consultar/resultado; nenhuma emissão alternativa foi iniciada."
-                ),
-            )
-            break
-        except SiteAutomationError as error:
-            if "erro 023" not in str(error).lower() or attempt >= retries:
-                if "erro 023" in str(error).lower() and retries:
+        click_and_wait_for_assisted_stage(
+            flow.get("query_url", "/cnpj/consultar"),
+            timeout_ms=flow.get("query_form_timeout_ms", 30000),
+            timeout_message=(
+                "Receita CNPJ: após o primeiro clique em Consultar Certidão, o portal não abriu "
+                "a etapa do período; nenhuma data foi alterada."
+            ),
+            stage_is_visible=query_date_form_is_visible,
+            stage_name="inicial",
+        )
+        # Preserve the portal-provided initial and final dates exactly as displayed.
+        click_and_wait_for_assisted_stage(
+            flow.get("query_results_url", "/cnpj/consultar/resultado"),
+            timeout_ms=flow.get("query_results_timeout_ms", 30000),
+            timeout_message=(
+                "Receita CNPJ: após o segundo clique em Consultar Certidão, o portal não abriu "
+                "os resultados; nenhuma data foi alterada."
+            ),
+            stage_is_visible=lambda current_page: _visible_locator(
+                current_page, flow["latest_second_copy"]
+            ) is not None,
+            stage_name="período",
+        )
+    else:
+        retries = {
+            "023": max(0, int(flow.get("query_023_retries", 2))),
+            "try_again": max(0, int(flow.get("query_try_again_retries", 1))),
+        }
+        retry_delays_ms = {
+            "023": max(0, int(flow.get("query_023_retry_delay_ms", 60000))),
+            "try_again": max(0, int(flow.get("query_try_again_retry_delay_ms", 60000))),
+        }
+        attempts = {reason: 0 for reason in retries}
+        while True:
+            consult_button = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
+            if consult_button is None:
+                raise SiteAutomationError("Receita CNPJ: botão Consultar Certidão não localizado.")
+            _dismiss_cookie_consent(page)
+            consult_button.click()
+
+            try:
+                wait_for_query_stage(
+                    page,
+                    flow.get("query_url", "/cnpj/consultar"),
+                    timeout_ms=flow.get("query_form_timeout_ms", 30000),
+                    timeout_message=(
+                        "Receita CNPJ: após a primeira consulta, o portal não abriu a rota /cnpj/consultar "
+                        "nem apresentou os campos de período. Nenhuma data foi alterada e nenhuma emissão "
+                        "alternativa foi iniciada."
+                    ),
+                    stage_is_visible=query_date_form_is_visible,
+                )
+
+                # O portal já carrega Data Inicial/Data Final preenchidas por padrão;
+                # não preencher nem alterar esses campos. Apenas consultar.
+                consult_again = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
+                if consult_again is None:
                     raise SiteAutomationError(
-                        f"Receita CNPJ: portal oficial retornou erro 023 após {attempt + 1} tentativa(s); "
-                        "o serviço não concluiu a consulta. Nenhum PDF foi emitido."
-                    ) from error
-                raise
-            attempt += 1
+                        "Receita CNPJ: botão da segunda consulta não localizado na etapa /cnpj/consultar."
+                    )
+                consult_again.click()
+
+                wait_for_query_stage(
+                    page,
+                    flow.get("query_results_url", "/cnpj/consultar/resultado"),
+                    timeout_ms=flow.get("query_results_timeout_ms", 30000),
+                    timeout_message=(
+                        "Receita CNPJ: após a segunda consulta, o portal não abriu "
+                        "/cnpj/consultar/resultado; nenhuma emissão alternativa foi iniciada."
+                    ),
+                    stage_is_visible=lambda current_page: _visible_locator(
+                        current_page, flow["latest_second_copy"]
+                    ) is not None,
+                )
+                break
+            except _RetryableReceitaQueryError as error:
+                if attempts[error.reason] >= retries[error.reason]:
+                    if error.reason == "023" and retries[error.reason]:
+                        raise SiteAutomationError(
+                            f"Receita CNPJ: portal oficial retornou erro 023 após "
+                            f"{attempts[error.reason] + 1} tentativa(s); "
+                            "o serviço não concluiu a consulta. Nenhum PDF foi emitido."
+                        ) from error
+                    if error.reason == "try_again":
+                        raise SiteAutomationError(
+                            f"{error} O portal não concluiu a consulta após "
+                            f"{attempts[error.reason] + 1} tentativa(s); nenhum PDF foi emitido."
+                        ) from error
+                    raise
+                attempts[error.reason] += 1
+                retry_delay_ms = retry_delays_ms[error.reason] * attempts[error.reason]
+                if on_status is not None:
+                    if error.reason == "023":
+                        status_message = (
+                            f"Portal Receita retornou erro 023; tentativa "
+                            f"{attempts[error.reason] + 1}/{retries[error.reason] + 1} "
+                            f"em {retry_delay_ms // 1000} segundos."
+                        )
+                    else:
+                        status_message = (
+                            f"Portal Receita solicitou nova tentativa; tentativa "
+                            f"{attempts[error.reason] + 1}/{retries[error.reason] + 1} "
+                            f"em {retry_delay_ms // 1000} segundos."
+                        )
+                    on_status("receita_inss_cnpj", "rodando", status_message)
+                page.wait_for_timeout(retry_delay_ms)
+                page.goto(flow["url"], wait_until="domcontentloaded", timeout=60000)
 
     download_button = _wait_for_visible_locator(page, flow["latest_second_copy"], timeout_ms=15000)
     if download_button is None:
@@ -1074,6 +1250,25 @@ def _run_simples_nacional_macro(page, flow: dict, document: str, target: Path, o
     more_info = _visible_locator(page, flow["more_info"])
     if more_info is not None:
         more_info.click()
+        page.wait_for_timeout(flow.get("more_info_min_wait_ms", 3000))
+        loading_deadline = time.monotonic() + flow.get("more_info_timeout_ms", 30000) / 1000
+        loading_cleared_at = None
+        while time.monotonic() < loading_deadline:
+            if _visible_locator(page, flow.get("more_info_loading", [])) is None:
+                if loading_cleared_at is None:
+                    loading_cleared_at = time.monotonic()
+                elif time.monotonic() - loading_cleared_at >= 1:
+                    break
+            else:
+                loading_cleared_at = None
+            page.wait_for_timeout(250)
+        else:
+            if _visible_locator(page, flow.get("more_info_loading", [])) is not None:
+                raise SiteAutomationError(
+                    "Simples Nacional: 'Mais informações' continuou carregando após "
+                    f"{flow.get('more_info_timeout_ms', 30000) // 1000} segundos; "
+                    "a geração do PDF foi interrompida."
+                )
     generate_pdf = _visible_locator(page, flow["generate_pdf"])
     if generate_pdf is None:
         _save_page_as_pdf(page, target, "Resultado oficial do Simples Nacional")
@@ -1305,7 +1500,15 @@ def run_site(
                 return _build_pdf_result(site_code, flow, target)
 
             if site_code == "receita_inss_cnpj":
-                _run_receita_cnpj_macro(page, flow, document, target, on_status, on_captcha)
+                _run_receita_cnpj_macro(
+                    page,
+                    flow,
+                    document,
+                    target,
+                    on_status,
+                    on_captcha,
+                    operator_assisted=bool((additional_data or {}).get("operator_assisted")),
+                )
                 return _build_pdf_result(site_code, flow, target)
 
             if site_code == "cndt":

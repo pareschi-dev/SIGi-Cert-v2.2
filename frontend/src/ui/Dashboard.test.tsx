@@ -1,7 +1,13 @@
 // Regression tests for the frontend dependency upgrade baseline.
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { addRecentCnpj, Dashboard, movePdfInOrder } from './Dashboard';
+import {
+  addRecentCnpj,
+  CertidaoItem,
+  Dashboard,
+  movePdfInOrder,
+  SelectionActionBar,
+} from './Dashboard';
 
 describe('Dashboard rendering', () => {
   it('renders the certificate consultation form without summary metrics', () => {
@@ -31,6 +37,79 @@ describe('Dashboard rendering', () => {
 
     expect(markup).toContain('role="combobox"');
     expect(markup).toContain('aria-autocomplete="list"');
+  });
+});
+
+describe('Certificate selection cards', () => {
+  it('renders a controlled checkbox and a link to the official portal', () => {
+    const markup = renderToStaticMarkup(
+      <CertidaoItem
+        certidao={{
+          codigo: 'receita_inss_cnpj',
+          nome: 'Certidão de Pessoa Jurídica (CNPJ)',
+          orgao: 'Receita Federal',
+          captcha: 'Desafio assistido',
+          url: 'https://example.com',
+          execution_mode: 'VISÍVEL',
+          document_types: ['CNPJ'],
+          integration_configured: true,
+          manual_only: false,
+          manual_mode: null,
+          category: 'Automáticas',
+        }}
+        selecionada
+        disabled={false}
+        onChange={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain('<article');
+    expect(markup).toContain('type="checkbox"');
+    expect(markup).toContain('checked=""');
+    expect(markup).toContain('border-blue-500 bg-blue-50/50');
+    expect(markup).toContain('href="https://example.com"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
+    expect(markup).toContain('Abrir portal');
+    expect(markup).not.toContain('Consultar');
+  });
+});
+
+describe('Selection action bar', () => {
+  it('renders only while at least one certificate is selected', () => {
+    expect(renderToStaticMarkup(
+      <SelectionActionBar
+        selectedCount={0}
+        disabled={false}
+        onClear={() => undefined}
+        onConsult={() => undefined}
+      />,
+    )).toBe('');
+
+    const markup = renderToStaticMarkup(
+      <SelectionActionBar
+        selectedCount={2}
+        disabled={false}
+        onClear={() => undefined}
+        onConsult={() => undefined}
+      />,
+    );
+    expect(markup).toContain('fixed bottom-0 left-0 w-full z-50 bg-white shadow-lg p-4 flex justify-between items-center');
+    expect(markup).toContain('2 certidões selecionadas');
+    expect(markup).toContain('Limpar seleção');
+    expect(markup).toContain('Consultar selecionadas');
+  });
+
+  it('uses the singular label for one selected certificate', () => {
+    const markup = renderToStaticMarkup(
+      <SelectionActionBar
+        selectedCount={1}
+        disabled={false}
+        onClear={() => undefined}
+        onConsult={() => undefined}
+      />,
+    );
+    expect(markup).toContain('1 certidão selecionada');
   });
 });
 

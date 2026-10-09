@@ -533,7 +533,10 @@ def _run_site_task(
                 consultation_id, code, kind, image, selector
             ),
             Path(target_directory),
-            additional_data=additional_data,
+            additional_data={
+                **(additional_data or {}),
+                **({"operator_assisted": True} if site_code == "receita_inss_cnpj" else {}),
+            },
         )
     except Exception as error:
         _set_site_status(consultation_id, site_code, "erro", {"erro": _safe_error_detail(error)})
@@ -1134,6 +1137,76 @@ async def upload_manual_pdf(
     return {"status": "sucesso", "arquivo": destination.name, "sha256": result["pdf_sha256"]}
 
 
+@app.post("/api/v1/consultas/{consultation_id}/pdf")
+async def upload_consultation_pdf(
+    consultation_id: str,
+    request: Request,
+    filename: str,
+    workspace_id: str = Depends(require_workspace),
+):
+    if (
+        Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or not re.fullmatch(r"[\w .()-]{1,180}\.pdf", filename, re.IGNORECASE)
+    ):
+        raise HTTPException(status_code=422, detail="Informe um nome de arquivo PDF válido.")
+    if filename.casefold() == "certidoes_unificadas.pdf":
+        raise HTTPException(status_code=422, detail="Este nome é reservado para o PDF unificado.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/pdf":
+        raise HTTPException(status_code=415, detail="Envie o arquivo com o tipo application/pdf.")
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > 50 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="O PDF excede o limite de 50 MB.")
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Tamanho do arquivo inválido.") from error
+    contents = await request.body()
+    if len(contents) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="O PDF excede o limite de 50 MB.")
+    if not contents.startswith(b"%PDF-"):
+        raise HTTPException(status_code=422, detail="O arquivo enviado não é um PDF válido.")
+    try:
+        reader = PdfReader(BytesIO(contents), strict=True)
+        if reader.is_encrypted or not reader.pages:
+            raise HTTPException(status_code=422, detail="O PDF está protegido ou não contém páginas.")
+    except HTTPException:
+        raise
+    except (PdfReadError, ValueError, OSError, EOFError) as error:
+        raise HTTPException(status_code=422, detail="Não foi possível ler o PDF enviado.") from error
+
+    with closing(_connect()) as connection:
+        consultation = connection.execute(
+            "SELECT documento_hash, iniciado_em FROM consultas "
+            "WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+    if consultation is None:
+        raise HTTPException(status_code=404, detail="Consulta não encontrada.")
+    directory = find_consultation_directory(
+        consultation["documento_hash"], consultation["iniciado_em"], _workspace_output_root(workspace_id)
+    )
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    if any(path.name.casefold() == filename.casefold() for path in directory.iterdir()):
+        raise HTTPException(status_code=409, detail="Já existe um arquivo com este nome nesta consulta.")
+    destination = directory / filename
+    try:
+        with destination.open("xb") as output:
+            output.write(contents)
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail="Já existe um arquivo com este nome nesta consulta.") from error
+    except OSError as error:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Não foi possível salvar o PDF na pasta da consulta.") from error
+    return {
+        "status": "sucesso",
+        "arquivo": destination.name,
+        "sha256": hashlib.sha256(contents).hexdigest(),
+    }
+
+
 @app.get("/api/v1/consultas/{consultation_id}/download.zip")
 def download_consultation_zip(
     consultation_id: str, workspace_id: str = Depends(require_workspace)
@@ -1179,6 +1252,83 @@ def download_consultation_zip(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.delete("/api/v1/consultas/{consultation_id}/arquivos/{filename}")
+def delete_consultation_pdf(
+    consultation_id: str,
+    filename: str,
+    workspace_id: str = Depends(require_workspace),
+):
+    if (
+        Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).suffix.lower() != ".pdf"
+    ):
+        raise HTTPException(status_code=404, detail="Arquivo PDF não encontrado.")
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            "SELECT documento_hash, iniciado_em FROM consultas "
+            "WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Consulta não encontrada.")
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    file_path = (directory / filename).resolve()
+    if file_path.parent != directory.resolve() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo PDF não encontrado.")
+
+    site_code = next(
+        (
+            code for code, flow in SITE_FLOWS.items()
+            if f"{flow.get('file_id', code)}.pdf".casefold() == filename.casefold()
+        ),
+        None,
+    )
+    with closing(_connect()) as connection, connection:
+        if site_code is not None:
+            site = connection.execute(
+                "SELECT status FROM consulta_sites WHERE consulta_id = ? AND site_codigo = ?",
+                (consultation_id, site_code),
+            ).fetchone()
+            if site is not None and site["status"] in {"pendente", "rodando", "aguardando_captcha"}:
+                raise HTTPException(status_code=409, detail="Aguarde o portal concluir antes de excluir este PDF.")
+        try:
+            file_path.unlink()
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="Não foi possível excluir o PDF.") from error
+        if site_code is not None and site is not None and site["status"] == "sucesso":
+            result = {"erro": "PDF removido pelo operador."}
+            connection.execute(
+                "UPDATE consulta_sites SET status = 'erro', resultado = ? "
+                "WHERE consulta_id = ? AND site_codigo = ?",
+                (json.dumps(result, ensure_ascii=False), consultation_id, site_code),
+            )
+            statuses = [
+                item["status"] for item in connection.execute(
+                    "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
+                )
+            ]
+            if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses):
+                overall = "concluida" if "sucesso" in statuses else "erro"
+            elif "aguardando_captcha" in statuses:
+                overall = "aguardando_captcha"
+            else:
+                overall = "em_andamento"
+            connection.execute(
+                "UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id)
+            )
+            _record_event(connection, consultation_id, "site_erro", {
+                "site_codigo": site_code, "status": "erro", "resultado": result,
+            })
+        _record_event(connection, consultation_id, "arquivo_excluido", {"arquivo": filename})
+    return {"status": "excluido", "arquivo": filename}
 
 
 @app.post("/api/v1/consultas/{consultation_id}/pdf/unir")

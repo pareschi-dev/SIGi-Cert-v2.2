@@ -28,6 +28,8 @@ from certhub.site_automation import (
     _reuse_visible_page,
     _wait_for_receita_state,
     _wait_for_visible_locator,
+    _dismiss_cookie_consent,
+    _route_matches_url_fragment,
     run_site,
 )
 
@@ -77,6 +79,20 @@ class FakeLocator:
     def nth(self, index):
         return self
 
+    def wait_for(self, state="visible", timeout=None):
+        consent_selectors = [
+            "[role='dialog'] button:has-text('Aceitar')",
+            "[role='dialog'] a:has-text('Aceitar')",
+            "button:has-text('Aceitar cookies')",
+            "a:has-text('Aceitar cookies')",
+        ]
+        if self.selector in self.page.visible_selectors or (
+            any(selector in self.selector for selector in consent_selectors)
+            and any(selector in self.page.visible_selectors for selector in consent_selectors)
+        ):
+            return
+        raise PlaywrightTimeoutError("simulated selector timeout")
+
     def is_visible(self):
         return self.selector in self.page.visible_selectors
 
@@ -98,11 +114,24 @@ class FakeLocator:
     def inner_text(self):
         if self.page.flow.get("fake_query_error") and self.selector in self.page.flow.get("query_error", []):
             return "Não foi possível concluir a ação. Erro 023 - tente novamente em alguns minutos."
+        if self.selector in self.page.flow.get("query_feedback", []):
+            return self.page.flow.get("fake_query_feedback", "")
         return "SICAF certidão CNPJ 12.345.678/0001-95"
 
     def click(self):
         self.page.clicked.append(self.selector)
         flow = self.page.flow
+        if flow.get("more_info") and self.selector == flow["more_info"][0]:
+            self.page.more_info_loading_waits = 0
+            if flow.get("more_info_loading"):
+                self.page.visible_selectors.add(flow["more_info_loading"][0])
+        if flow.get("generate_pdf") and self.selector == flow["generate_pdf"][0]:
+            assert not any(
+                selector in self.page.visible_selectors
+                for selector in flow.get("more_info_loading", [])
+            )
+        if "Aceitar" in self.selector:
+            self.page.visible_selectors.discard(self.selector)
         if flow.get("fake_response") and self.page.response_callback:
             self.page.response_callback(flow["fake_response"])
         if flow.get("consult") and self.selector == flow["consult"][0]:
@@ -125,10 +154,25 @@ class FakeLocator:
             if self.page.consult_clicks == 1:
                 self.page.query_attempts += 1
                 if flow.get("fake_query_form", True):
-                    self.page.url = "https://portal.test/servico/certidoes/#/home/cnpj/consultar"
+                    self.page.url = (
+                        "https://portal.test/servico/certidoes/#/home/cnpj/consultar"
+                        f"{flow.get('fake_query_route_suffix', '')}"
+                    )
+                elif flow.get("fake_query_form_controls"):
+                    self.page.visible_selectors.update(
+                        selector
+                        for key in ("query_form_start_date", "query_form_end_date")
+                        for selector in flow.get(key, [])
+                    )
+                if flow.get("fake_query_feedback"):
+                    feedback_attempts = flow.get("fake_query_feedback_attempts")
+                    if feedback_attempts is None or self.page.query_attempts <= feedback_attempts:
+                        self.page.visible_selectors.update(flow.get("query_feedback", []))
             elif self.page.consult_clicks == 2:
                 if flow.get("fake_query_results", True):
                     self.page.url = "https://portal.test/servico/certidoes/#/home/cnpj/consultar/resultado"
+                    self.page.visible_selectors.add(flow["latest_second_copy"][0])
+                elif flow.get("fake_query_results_controls"):
                     self.page.visible_selectors.add(flow["latest_second_copy"][0])
             should_fail_query = flow.get("fake_query_error") and (
                 self.page.query_attempts <= flow.get("fake_query_error_attempts", 999)
@@ -163,6 +207,8 @@ class FakeLocator:
                 self.page.visible_selectors.add(flow["download_button"][0])
             if flow.get("result_notice") and not flow.get("fake_hcaptcha_after_submit") and not flow.get("fake_hidden_hcaptcha_after_submit"):
                 self.page.visible_selectors.add(flow["result_notice"][0])
+                if flow.get("more_info"):
+                    self.page.visible_selectors.add(flow["more_info"][0])
             if flow.get("fake_hcaptcha_after_submit"):
                 self.page.delayed_selector = flow["captcha_hcaptcha"][0]
             if flow.get("result_url"):
@@ -251,6 +297,13 @@ class FakePage:
 
     def wait_for_timeout(self, timeout):
         self.waits += 1
+        if getattr(self, "more_info_loading_waits", None) is not None:
+            self.more_info_loading_waits += 1
+            if (
+                not self.flow.get("fake_more_info_loading_never")
+                and self.more_info_loading_waits >= self.flow.get("fake_more_info_loading_waits", 0)
+            ):
+                self.visible_selectors.difference_update(self.flow.get("more_info_loading", []))
         if self.delayed_selector and self.waits == 2:
             self.visible_selectors.add(self.delayed_selector)
 
@@ -653,6 +706,34 @@ def test_portal_config_selectors_keep_code_fallbacks():
     assert "input[placeholder*='CNPJ' i]" in SITE_FLOWS["receita_inss_cnpj"]["document"]
 
 
+@pytest.mark.parametrize(
+    ("url", "fragment", "matches"),
+    [
+        ("https://portal.test/#/home/cnpj/consultar", "/cnpj/consultar", True),
+        ("https://portal.test/#/home/cnpj/consultar/", "/cnpj/consultar", True),
+        ("https://portal.test/#/home/cnpj/consultar?origem=home", "/cnpj/consultar", True),
+        ("https://portal.test/#/home/cnpj/consultar/resultado", "/cnpj/consultar", False),
+        ("https://portal.test/#/home/cnpj/consultar/resultado", "/cnpj/consultar/resultado", True),
+    ],
+)
+def test_route_matching_ignores_trailing_slash_and_query_without_matching_child_routes(
+    url, fragment, matches
+):
+    assert _route_matches_url_fragment(url, fragment) is matches
+
+
+def test_cookie_consent_dismissal_uses_visible_accept_button():
+    flow = {"document": [], "consult": []}
+    page = FakePage(flow)
+    accept_button = "[role='dialog'] button:has-text('Aceitar')"
+    page.visible_selectors.add(accept_button)
+
+    _dismiss_cookie_consent(page)
+
+    assert page.clicked == [accept_button]
+    assert accept_button not in page.visible_selectors
+
+
 def test_cnj_searches_then_clicks_negative_certificate(monkeypatch, tmp_path):
     flow = SITE_FLOWS["inelegibilidade_cnj"]
     manager = FakePlaywrightManager(flow)
@@ -698,6 +779,67 @@ def test_receita_cnpj_downloads_second_copy_of_most_recent_certificate(monkeypat
     assert result["pdf_path"].endswith("receita_cnpj.pdf")
 
 
+def test_receita_cnpj_assisted_mode_clicks_both_steps_and_downloads_without_editing_dates(
+    monkeypatch, tmp_path
+):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow["fake_query_feedback"] = "Please try again. ⚠️"
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    captcha_calls = []
+    statuses = []
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: statuses.append(args),
+        lambda *args: captcha_calls.append(args),
+        tmp_path,
+        additional_data={"operator_assisted": True},
+    )
+
+    page = manager.browser.page
+    assert captcha_calls == []
+    assert page.clicked == [
+        flow["consult"][0],
+        flow["consult"][0],
+        flow["latest_second_copy"][0],
+    ]
+    assert page.filled == {flow["document"][0]: "12.345.678/0001-95"}
+    assert not any(status[1] == "aguardando_captcha" for status in statuses)
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_receita_cnpj_assisted_mode_does_not_retry_official_try_again_response_or_download(
+    monkeypatch, tmp_path
+):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow.update(
+        fake_query_feedback="Please try again. ⚠️",
+        fake_query_form=False,
+        query_form_timeout_ms=1,
+    )
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    with pytest.raises(SiteAutomationError, match="Repetição automática desativada no modo assistido"):
+        run_site(
+            "consultation-id",
+            "receita_inss_cnpj",
+            "12345678000195",
+            lambda *args: None,
+            lambda *args: None,
+            tmp_path,
+            additional_data={"operator_assisted": True},
+        )
+
+    assert manager.browser.page.clicked == [flow["consult"][0]]
+    assert manager.browser.page.goto_calls == 1
+    assert manager.browser.page.filled == {flow["document"][0]: "12.345.678/0001-95"}
+    assert not (tmp_path / "receita_cnpj.pdf").exists()
+
+
 def test_receita_cnpj_falls_back_to_new_emission_if_query_has_no_rows(monkeypatch, tmp_path):
     flow = dict(SITE_FLOWS["receita_inss_cnpj"])
     flow["query_results_timeout_ms"] = 1
@@ -738,6 +880,34 @@ def test_receita_cnpj_falls_back_to_emission_if_query_form_is_unavailable(monkey
         )
 
     assert manager.browser.page.clicked == [flow["consult"][0]]
+
+
+def test_receita_cnpj_surfaces_sanitized_official_feedback_without_changing_dates(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow.update(
+        fake_query_form=False,
+        fake_query_feedback="CNPJ 12.345.678/0001-95: consulta temporariamente indisponível",
+        query_form_timeout_ms=1,
+    )
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    with pytest.raises(SiteAutomationError) as error:
+        run_site(
+            "consultation-id",
+            "receita_inss_cnpj",
+            "12345678000195",
+            lambda *args: None,
+            lambda *args: None,
+            tmp_path,
+        )
+
+    assert "consulta temporariamente indisponível" in str(error.value)
+    assert "12.345.678/0001-95" not in str(error.value)
+    assert "nenhuma data foi alterada" in str(error.value).lower()
+    assert manager.browser.page.clicked == [flow["consult"][0]]
+    assert set(manager.browser.page.filled) == {flow["document"][0]}
 
 
 def test_receita_cnpj_does_not_switch_to_emission_when_query_form_is_missing(monkeypatch, tmp_path):
@@ -786,6 +956,65 @@ def test_receita_cnpj_fills_document_before_first_consult_and_uses_two_step_quer
         "12.345.678/0001-95",
     ]
     assert manager.browser.page.filled == {flow["document"][0]: "12.345.678/0001-95"}
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_receita_cnpj_accepts_query_string_and_trailing_slash_in_first_route(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow["fake_query_route_suffix"] = "/?origem=consulta"
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert manager.browser.page.clicked == [
+        flow["consult"][0],
+        flow["consult"][0],
+        flow["latest_second_copy"][0],
+    ]
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_receita_cnpj_uses_visible_date_form_when_portal_route_does_not_change(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow.update(
+        fake_query_form=False,
+        fake_query_form_controls=True,
+        fake_query_results=False,
+        fake_query_results_controls=True,
+    )
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    page = manager.browser.page
+    assert page.clicked == [
+        flow["consult"][0],
+        flow["consult"][0],
+        flow["latest_second_copy"][0],
+    ]
+    assert page.documents_at_consult == [
+        "12.345.678/0001-95",
+        "12.345.678/0001-95",
+    ]
+    assert set(page.filled) == {flow["document"][0]}
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 
@@ -853,6 +1082,7 @@ def test_receita_cnpj_retries_transient_error_023_and_downloads_pdf(monkeypatch,
 
 def test_receita_cnpj_visible_macro_waits_for_operator_captcha(monkeypatch, tmp_path):
     flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow["fake_query_feedback"] = "Please try again. ⚠️"
     manager = FakePlaywrightManager(flow)
     page = manager.browser.page
     captcha_selector = flow["captcha_recaptcha"][0]
@@ -868,6 +1098,7 @@ def test_receita_cnpj_visible_macro_waits_for_operator_captcha(monkeypatch, tmp_
     def resolve_in_browser(_page, site, _flow, captcha, handler):
         handler(site, captcha[0], None, None)
         page.visible_selectors.discard(captcha_selector)
+        page.visible_selectors.difference_update(flow.get("query_feedback", []))
 
     monkeypatch.setattr("certhub.site_automation._handle_human_captcha", resolve_in_browser)
 
@@ -884,6 +1115,66 @@ def test_receita_cnpj_visible_macro_waits_for_operator_captcha(monkeypatch, tmp_
     assert any(status[1] == "aguardando_captcha" for status in statuses)
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
     assert manager.cdp_urls == ["http://127.0.0.1:9222"]
+
+
+def test_receita_cnpj_ignores_try_again_feedback_after_advancing_to_next_stage(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow.update(
+        fake_query_feedback="Please try again. ⚠️",
+        fake_query_feedback_attempts=1,
+        query_try_again_retries=1,
+        query_try_again_retry_delay_ms=0,
+    )
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    statuses = []
+
+    result = run_site(
+        "consultation-id",
+        "receita_inss_cnpj",
+        "12345678000195",
+        lambda *args: statuses.append(args),
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert manager.browser.page.goto_calls == 1
+    assert manager.browser.page.clicked == [
+        flow["consult"][0],
+        flow["consult"][0],
+        flow["latest_second_copy"][0],
+    ]
+    assert not any("tentativa " in (status[2] or "") for status in statuses)
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_receita_cnpj_stops_after_limited_try_again_retries_without_alternate_emission(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["receita_inss_cnpj"])
+    flow.update(
+        fake_query_feedback="Please try again. ⚠️",
+        fake_query_form=False,
+        query_form_timeout_ms=1,
+        query_try_again_retries=1,
+        query_try_again_retry_delay_ms=0,
+    )
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "receita_inss_cnpj": flow})
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    with pytest.raises(SiteAutomationError, match="após 2 tentativa\\(s\\); nenhum PDF foi emitido"):
+        run_site(
+            "consultation-id",
+            "receita_inss_cnpj",
+            "12345678000195",
+            lambda *args: None,
+            lambda *args: None,
+            tmp_path,
+        )
+
+    assert manager.browser.page.clicked == [flow["consult"][0], flow["consult"][0]]
+    assert manager.browser.page.goto_calls == 2
+    assert not (tmp_path / "receita_cnpj.pdf").exists()
 
 
 def test_receita_cnpj_ignores_passive_hcaptcha_frame_without_visible_challenge(monkeypatch, tmp_path):
@@ -1228,6 +1519,61 @@ def test_simples_nacional_waits_for_status_and_downloads_generated_pdf(tmp_path)
     assert page.filled["input.cnpj"] == "08037769000196"
     assert page.clicked == ["button.consultar", "button.info", "button.pdf"]
     assert (tmp_path / "simples_nacional.pdf").read_bytes().startswith(b"%PDF-")
+
+
+def test_simples_nacional_waits_for_more_info_spinner_to_finish_before_generating_pdf(tmp_path):
+    flow = {
+        "document": ["input.cnpj"],
+        "submit": ["button.consultar"],
+        "result_notice": ["text=Situação Atual"],
+        "more_info": ["button.info"],
+        "more_info_loading": [".spinner"],
+        "generate_pdf": ["button.pdf"],
+        "fake_more_info_loading_waits": 4,
+    }
+    page = FakePage(flow)
+
+    _run_simples_nacional_macro(
+        page,
+        flow,
+        "08037769000196",
+        tmp_path / "simples_nacional.pdf",
+        lambda *args: None,
+        lambda *args: None,
+    )
+
+    assert page.more_info_loading_waits >= flow["fake_more_info_loading_waits"]
+    assert page.clicked == ["button.consultar", "button.info", "button.pdf"]
+    assert ".spinner" not in page.visible_selectors
+    assert (tmp_path / "simples_nacional.pdf").read_bytes().startswith(b"%PDF-")
+
+
+def test_simples_nacional_stops_if_more_info_spinner_does_not_finish(tmp_path):
+    flow = {
+        "document": ["input.cnpj"],
+        "submit": ["button.consultar"],
+        "result_notice": ["text=Situação Atual"],
+        "more_info": ["button.info"],
+        "more_info_loading": [".spinner"],
+        "generate_pdf": ["button.pdf"],
+        "fake_more_info_loading_never": True,
+        "more_info_min_wait_ms": 0,
+        "more_info_timeout_ms": 1,
+    }
+    page = FakePage(flow)
+
+    with pytest.raises(SiteAutomationError, match="Mais informações.*continuou carregando"):
+        _run_simples_nacional_macro(
+            page,
+            flow,
+            "08037769000196",
+            tmp_path / "simples_nacional.pdf",
+            lambda *args: None,
+            lambda *args: None,
+        )
+
+    assert page.clicked == ["button.consultar", "button.info"]
+    assert not (tmp_path / "simples_nacional.pdf").exists()
 
 
 def test_simples_nacional_reports_hcaptcha_that_appears_after_submit(tmp_path):

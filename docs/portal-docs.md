@@ -4,7 +4,7 @@ Os dez portais estão roteados para fluxos Playwright. Os fluxos só retornam su
 
 | Portal | Modo definido | Estado da integração |
 |---|---|---|
-| Receita CNPJ | INTERNO | Macro com consulta em etapas, segunda via e validação de PDF. |
+| Receita CNPJ | VISÍVEL | Usa o Edge/Chrome do operador via CDP. A macro preenche o CNPJ, clica em “Consultar Certidão” nas duas etapas sem alterar as datas e baixa a segunda via mais recente. Após cada clique, a macro prioriza confirmar a próxima etapa esperada; só para sem repetir o envio se o portal solicitar nova tentativa e não avançar. |
 | FGTS/CRF | VISÍVEL | Abre a aba do operador via CDP, executa consulta/visualização, abre a página oficial de impressão e gera automaticamente o PDF na pasta da consulta. |
 | CNJ | INTERNO | Pesquisa e emite somente certidão negativa; resultado positivo falha explicitamente. |
 | Receita CPF | INTERNO | Solicita CPF e data de nascimento, percorre consulta/resultado e baixa segunda via. |
@@ -12,7 +12,7 @@ Os dez portais estão roteados para fluxos Playwright. Os fluxos só retornam su
 | CGU | VISÍVEL/CAPTCHA | Seleciona ente privado/certidão, consulta, trata CAPTCHA e baixa o resultado; sessão autenticada pode ser exigida pelo portal. |
 | Comprovante CNPJ | VISÍVEL/CAPTCHA | Preenche CNPJ, aguarda hCaptcha/resultado e imprime a página oficial em PDF. |
 | TCU | INTERNO | Alterna para CPF quando necessário, emite, aguarda e baixa a certidão. |
-| Simples Nacional | INTERNO | Consulta CNPJ, aguarda Situação Atual, abre mais informações e baixa PDF ou imprime a página oficial. |
+| Simples Nacional | VISÍVEL | Consulta CNPJ, aguarda Situação Atual, abre “Mais informações”, espera pelo menos 3 segundos e até o indicador de carregamento desaparecer antes de gerar o PDF. |
 | SICAF | TOKEN | Aguarda autenticação por certificado/token e confirmação do operador com a certidão aberta; gera PDF da página oficial. |
 
 ## Regras de CAPTCHA

@@ -14,7 +14,7 @@
 2. A API valida os dígitos e grava hash e máscara do documento; o identificador completo segue apenas em memória para as tarefas.
 3. A API roteia os dez portais para macros próprios. Receita CPF também exige data de nascimento; SICAF exige autenticação com certificado/token. Os portais permanecem independentes, então falha de um não impede os demais.
 4. O progresso por site é persistido e transmitido em `/api/v1/consultas/{id}/stream`.
-5. A API cria uma pasta única `{documento}_{YYYY-MM-DD}_{HH-MM-SS}` em Downloads e todos os PDFs da consulta ficam lado a lado como `{site_id}.pdf`. Configure outra raiz com `CERTHUB_DOWNLOADS_DIR`.
+5. O backend cria uma pasta de consulta sob `CERTHUB_DOWNLOADS_DIR` (ou a pasta Downloads do usuário que executa o backend) e salva nela os PDFs automáticos. Para portais manuais, o operador baixa o PDF oficial e o envia pelo histórico; a API valida e grava o arquivo canônico na mesma pasta da consulta. O card “Unir PDFs da sessão” também aceita vários PDFs arrastados do computador ou escolhidos pelo seletor, e permite excluir arquivos da sessão. Assim, PDFs automáticos e manuais podem ser unidos no painel. “Baixar ZIP” transfere uma cópia dos PDFs para o computador que está usando o navegador; isso não muda a localização da pasta de trabalho do backend.
 
 ## CAPTCHA
 
