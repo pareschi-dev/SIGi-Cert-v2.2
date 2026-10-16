@@ -28,14 +28,15 @@ operados manualmente pelo painel, sem interação automatizada com o portal.
 
 ## ⚠️ MODOS DE EXECUÇÃO
 
-Os fluxos internos não devem mostrar cliques nem janelas do navegador.
+Todos os fluxos automatizados operam em aba visível do Chrome do
+operador via CDP; nenhum deles roda mais em headless.
 Os três portais com CAPTCHA são **100% manuais**: o painel abre o endereço
 oficial; o operador emite e salva o PDF na pasta da sessão.
 
 | Modo | Comportamento | Portais |
 |---|---|---|
-| `INTERNO` | 100% headless, invisível, sem janela | Receita CPF, CNJ e TCU |
-| `VISÍVEL` | Macro opera em aba real do Chrome conectada via CDP | Receita CNPJ, FGTS e Simples Nacional |
+| `INTERNO` | 100% headless, invisível, sem janela (modo reserva: nenhum portal usa hoje) | — |
+| `VISÍVEL` | Macro opera em aba real do Chrome conectada via CDP | Receita CNPJ, Receita CPF, FGTS, CNJ, TCU e Simples Nacional |
 | `MANUAL` | Botão “Abrir site”; operador faz a emissão no portal e salva o PDF na pasta da sessão | CNDT, CGU e Comprovante CNPJ |
 | `TOKEN` | Card SICAF separado; operador autentica e salva o PDF manualmente | SICAF |
 
@@ -71,10 +72,10 @@ text
 ### Estrutura resultante
 ~/Downloads/08037769000196_2026-10-02_14-30-45/
 ├── receita_cnpj.pdf (VISÍVEL/CDP)
-├── receita_cpf.pdf (INTERNO)
+├── receita_cpf.pdf (VISÍVEL/CDP)
 ├── fgts_crf.pdf (VISÍVEL/CDP)
-├── cnj_improbidade.pdf (INTERNO)
-├── tcu_licitantes.pdf (INTERNO)
+├── cnj_improbidade.pdf (VISÍVEL/CDP)
+├── tcu_licitantes.pdf (VISÍVEL/CDP)
 ├── simples_nacional.pdf (VISÍVEL/CDP)
 ├── cndt.pdf (MANUAL)
 ├── cgu_certidoes.pdf (MANUAL)
@@ -86,6 +87,29 @@ text
 **Os 10 arquivos ficam lado a lado na mesma pasta, independente do
 modo que os gerou.**
 
+### Número de ordem nas certidões de CNPJ
+
+Em consultas de **CNPJ**, cada PDF ganha o número da ordem oficial da
+tabela do operador na frente do nome (a certidão de CPF fica de fora):
+
+| # | Arquivo |
+|---|---|
+| 1 | `1_compras_gov.pdf` |
+| 2 | `2_receita_cnpj.pdf` |
+| 3 | `3_fgts_crf.pdf` |
+| 4 | `4_cndt.pdf` |
+| 5 | `5_cnj_improbidade.pdf` |
+| 6 | `6_cgu_certidoes.pdf` |
+| 7 | `7_receita_cnpj_comprovante.pdf` |
+| 8 | `8_tcu_licitantes.pdf` |
+| 9 | `9_simples_nacional.pdf` |
+| — | `receita_cpf.pdf` (sem número) |
+
+O número é o que ordena os arquivos no painel, no ZIP e no PDF unificado,
+mesmo que os portais terminem fora de ordem. Em consultas de **CPF**, os
+nomes continuam sem número (`{site_id}.pdf`). Pastas antigas continuam
+legíveis: a API aceita o nome numerado e o `{site_id}.pdf` legado.
+
 ### Regras de nomenclatura
 
 | Campo | Formato | Exemplo |
@@ -94,7 +118,8 @@ modo que os gerou.**
 | Data | `YYYY-MM-DD` | `2026-10-02` |
 | Hora | `HH-MM-SS` (24h) | `14-30-45` |
 | Separador | `_` (underscore) | — |
-| Arquivo do PDF | `{site_id}.pdf` | `receita_cnpj.pdf` |
+| Arquivo do PDF (CNPJ) | `{n}_{site_id}.pdf` — n = ordem oficial | `2_receita_cnpj.pdf` |
+| Arquivo do PDF (CPF) | `{site_id}.pdf` (sem número) | `receita_cpf.pdf` |
 
 ### Como obter o caminho de Downloads
 
@@ -128,9 +153,10 @@ text
 
 ## 🔀 MODOS DE EXECUÇÃO
 
-### MODO INTERNO (headless, invisível)
+### MODO INTERNO (headless, invisível) — sem portais hoje
 
-**Quando usar:** portais sem CAPTCHA.
+**Quando usar:** nenhum portal. `receita_cpf`, `cnj_improbidade` e
+`tcu_licitantes` passaram a rodar em MODO VISÍVEL, na aba do operador.
 
 **Comportamento:**
 - Playwright lança um Chromium **headless** (sem UI).
@@ -143,8 +169,7 @@ text
 painel do SIGi Certidões (via WebSocket).
 - Ao final, o operador vê o botão "Abrir pasta" no painel.
 
-**Portais:**
-`receita_cpf`, `cnj_improbidade`, `tcu_licitantes`.
+**Portais:** nenhum (os três acima agora usam MODO VISÍVEL/CDP).
 
 ---
 
@@ -190,19 +215,19 @@ text
 | # | ID | Serviço | Órgão | Modo | Download | Destino |
 |---|---|---|---|---|---|---|
 | 1 | `receita_cnpj` | Certidão de Pessoa Jurídica (CNPJ) | Receita Federal | VISÍVEL/CDP | `expect_download` | pasta comum |
-| 2 | `receita_cpf` | Certidão de Pessoa Física (CPF) | Receita Federal | INTERNO | `expect_download` | pasta comum |
+| 2 | `receita_cpf` | Certidão de Pessoa Física (CPF) | Receita Federal | VISÍVEL/CDP | `expect_download` | pasta comum |
 | 3 | `fgts_crf` | Certificado de Regularidade do FGTS | Caixa | VISÍVEL/CDP | `page_pdf` | pasta comum |
 | 4 | `cndt` | Certidão Negativa de Débitos Trabalhistas | TST | MANUAL | operador salva na pasta da sessão | pasta comum |
-| 5 | `cnj_improbidade` | Improbidade Administrativa e Inelegibilidade | CNJ | INTERNO | `auto_listener` | pasta comum |
+| 5 | `cnj_improbidade` | Improbidade Administrativa e Inelegibilidade | CNJ | VISÍVEL/CDP | `auto_listener` | pasta comum |
 | 6 | `cgu_certidoes` | Certidão Negativa Correcional | CGU | MANUAL | operador salva na pasta da sessão | pasta comum |
 | 7 | `receita_cnpj_comprovante` | Comprovante de Inscrição e Situação Cadastral | Receita Federal | MANUAL | operador salva na pasta da sessão | pasta comum |
-| 8 | `tcu_licitantes` | Certidão de Licitantes Inidôneos | TCU | INTERNO | `auto_listener` | pasta comum |
+| 8 | `tcu_licitantes` | Certidão de Licitantes Inidôneos | TCU | VISÍVEL/CDP | `auto_listener` | pasta comum |
 | 9 | `simples_nacional` | Consulta Optantes pelo Simples Nacional | Receita Federal | VISÍVEL/CDP | `auto_listener` | pasta comum |
 | 10 | `compras_gov` | SICAF | Compras.gov.br | TOKEN | `hitl_print` | pasta comum |
 
 **Resumo:**
-- **3 fluxos** em MODO INTERNO.
-- **3 macros** em MODO VISÍVEL/CDP.
+- **Nenhum fluxo** em MODO INTERNO.
+- **6 macros** em MODO VISÍVEL/CDP.
 - **3 portais** em MODO MANUAL.
 - **1 portal** em MODO TOKEN.
 - **10 portais** salvando na **mesma pasta comum**.
@@ -222,7 +247,7 @@ text
 Esta pasta será usada por **todos os 10 portais**, sem exceção.
 4. **Exibir** o catálogo dos serviços.
 5. **Receber** a seleção.
-6. Executar os fluxos internos headless; nos portais manuais, abrir o site oficial e orientar o operador a salvar na pasta compartilhada.
+6. Executar as macros na aba visível do operador (CDP); nos portais manuais, abrir o site oficial e orientar o operador a salvar na pasta compartilhada.
 7. **Emitir eventos** via WebSocket em tempo real.
 8. **Entregar** ao final: status por site, caminho único da pasta,
 hashes SHA-256 de cada PDF.
@@ -230,7 +255,7 @@ hashes SHA-256 de cada PDF.
 ### Regras invioláveis
 
 1. **MODO INTERNO** = nunca abrir janela visível.
-2. Receita CNPJ, FGTS e Simples Nacional usam macros em Chrome real via CDP; Receita CPF, CNJ e TCU rodam headless.
+2. Todos os fluxos automatizados (Receita CNPJ, Receita CPF, FGTS, CNJ, TCU e Simples Nacional) usam macros em Chrome real via CDP; nenhum roda em headless.
 3. `cndt`, `ceis_cgu` e `cartao_cnpj` são exclusivamente manuais: o painel cria sessão e usa “Abrir site”; não iniciar Playwright para esses portais.
 4. **NUNCA** burlar CAPTCHA.
 5. **NUNCA** considerar consulta manual concluída só porque a aba foi aberta.
@@ -239,9 +264,10 @@ hashes SHA-256 de cada PDF.
 8. **SEMPRE** calcular SHA-256 do PDF.
 9. **SEMPRE** mascarar CPF/CNPJ no histórico.
 10. **NUNCA** persistir CPF/CNPJ completo em claro no banco.
-11. **SEMPRE** salvar TODOS os PDFs — dos 10 portais — na **mesma pasta
+11. Macros automáticos aguardam 2 segundos após cada clique bem-sucedido. Se um clique falhar, aguardar 2 segundos e tentar novamente uma única vez, somente se a página não tiver avançado.
+12. **SEMPRE** salvar TODOS os PDFs — dos 10 portais — na **mesma pasta
  comum** `~/Downloads/{documento}_{data}_{hora}/`.
-12. **Em caso de falha de seletor**: reportar e NÃO insistir.
+13. **Em caso de falha de seletor**: reportar e NÃO insistir.
 
 ---
 
@@ -273,14 +299,14 @@ CAPTCHA: se aparecer na aba visível, aguardar resolução manual pelo operador;
 não resolver nem contornar automaticamente. Erro 023 continua sujeito às
 tentativas limitadas configuradas, com pausa entre tentativas.
 2. receita_cpf — Certidão de Pessoa Física (CPF)
-Modo: INTERNO
+Modo: VISÍVEL via CDP
 URL: https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cpf#
 Download: expect_download
 Destino: {pasta_comum}/receita_cpf.pdf
 
 Fluxo:
 
-Abrir URL (headless).
+Abrir URL em aba visível do Chrome do operador via CDP.
 
 Preencher CPF.
 
@@ -381,26 +407,19 @@ botao_emitir    = 'role=button[name="Emitir Certidão"]'
 Timeout HITL: 5 minutos.
 
 5. cnj_improbidade — Improbidade Administrativa e Inelegibilidade
-Modo: INTERNO
+Modo: VISÍVEL via CDP
 URL: https://www.cnj.jus.br/improbidade_adm/consultar_requerido.php?validar=form
 Download: auto_listener
 Destino: {pasta_comum}/cnj_improbidade.pdf
 
 Fluxo:
 
-Abrir URL (headless).
+Abrir URL em aba visível do Chrome do operador via CDP.
 
-Preencher CPF/CNPJ.
-
-Clicar em Pesquisar.
-
-Verificar se há Nenhum Requerido encontrado:
-
-Sim: prosseguir.
-
-Não: retornar ERRO "Foram encontradas condenações".
-
-Clicar em Gerar Certidão Negativa.
+Preencher CPF/CNPJ e clicar em Pesquisar. Aguardar a tabela de
+resultados do portal (mesmo sem requeridos) — é ela que libera o
+botão Gerar Certidão Negativa, que só aparece depois da pesquisa.
+Então clicar em Gerar Certidão Negativa.
 
 Capturar download automático.
 
@@ -409,9 +428,9 @@ Validar %PDF- e calcular SHA-256.
 Seletores:
 
 python
-campo_documento = 'input[name="cpf_cnpj"], input[id="cpf_cnpj"]'
+campo_documento = 'input[name*="cpf" i], input[id*="cpf" i], input[type="text"]'
 botao_pesquisar = 'input[value="Pesquisar"], button:has-text("Pesquisar")'
-botao_gerar     = 'input[value="Gerar Certidão Negativa"]'
+botao_gerar     = 'input[value*="Gerar Certidão Negativa" i], button:has-text("Gerar Certidão Negativa")'
 6. cgu_certidoes — Certidão Negativa Correcional
 Modo: VISÍVEL/CAPTCHA
 URL: https://certidoes.cgu.gov.br/
@@ -501,14 +520,14 @@ botao_consultar = 'input[value="CONSULTAR"]'
 Timeout HITL: 5 minutos.
 
 8. tcu_licitantes — Certidão de Licitantes Inidôneos
-Modo: INTERNO
+Modo: VISÍVEL via CDP
 URL: https://certidoes.apps.tcu.gov.br/emitir-certidao-inidoneos
 Download: auto_listener
 Destino: {pasta_comum}/tcu_licitantes.pdf
 
 Fluxo:
 
-Abrir URL (headless).
+Abrir URL em aba visível do Chrome do operador via CDP.
 
 Se CPF: clicar no toggle CPF. Se CNPJ: manter padrão.
 
@@ -592,9 +611,9 @@ Nota: este é o único portal com passo manual irredutível.
 
 🔄 ESTRATÉGIAS DE DOWNLOAD
 Estratégia	Descrição	Modo aplicável
-auto_listener	Listener global captura o download disparado pelo servidor.	INTERNO e VISÍVEL
-expect_download	page.expect_download() em volta do clique no botão.	INTERNO
-page_pdf	page.pdf(path=..., format="A4", print_background=True).	INTERNO
+auto_listener	Listener global captura o download disparado pelo servidor.	VISÍVEL
+expect_download	page.expect_download() em volta do clique no botão.	VISÍVEL
+page_pdf	page.pdf(path=..., format="A4", print_background=True).	VISÍVEL
 hitl_print	Operador clica em "Imprimir" e salva manualmente.	TOKEN
 Todos os modos gravam na MESMA pasta comum:
 ~/Downloads/{documento}_{data}_{hora}/{site_id}.pdf
@@ -635,10 +654,10 @@ page = context.new_page()
 page.goto(url_do_portal)
 A aba aparece no navegador do operador.
 
-Para o MODO INTERNO, o backend lança o Chromium headless via
+O MODO INTERNO (hoje sem portais) lançaria Chromium headless via
 playwright.chromium.launch(headless=True).
 
-Em ambos os casos, o PDF final é salvo na mesma pasta comum.
+Em todos os casos, o PDF final é salvo na mesma pasta comum.
 
 📤 FORMATO DE SAÍDA (por consulta)
 json
@@ -649,7 +668,7 @@ json
   "resultados": [
     {
       "site": "receita_cnpj",
-      "modo": "INTERNO",
+      "modo": "VISÍVEL",
       "status": "sucesso",
       "pdf_path": "~/Downloads/08037769000196_2026-10-02_14-30-45/receita_cnpj.pdf",
       "sha256": "abc123..."
@@ -678,8 +697,8 @@ pdf_path apontam para a mesma pasta — independente do modo.
 ~/Downloads/{documento}_{data}_{hora}/.
 ☑ Nenhuma subpasta por portal, nenhuma separação por modo.
 ☑ Todos os PDFs lado a lado na mesma pasta.
-☑ Nome do arquivo: {site_id}.pdf.
-☑ Modo INTERNO (headless, invisível).
+☑ Nome do arquivo: {n}_{site_id}.pdf em consultas de CNPJ (ordem oficial 1–9); {site_id}.pdf em CPF.
+☑ Todos os fluxos automatizados em MODO VISÍVEL (aba do operador via CDP).
 ☑ FGTS em modo VISÍVEL, com geração automática do PDF oficial.
 ☑ Modo VISÍVEL/CAPTCHA (aba do usuário via CDP).
 ☑ Modo TOKEN (SICAF, única exceção).

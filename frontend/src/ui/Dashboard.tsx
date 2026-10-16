@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import sigiLogo from '../../../logo/logo_sigi_06_monograma_abstrato.png';
-import { companyDirectory, filterDirectoryEntries, type DirectoryEntry } from './companyDirectory';
+import { companyDirectory, filterDirectoryEntries, findDirectoryName, type DirectoryEntry } from './companyDirectory';
 
 type CertificateCategory = 'Automáticas' | 'Manuais (CAPTCHA)' | 'SICAF';
 
@@ -138,6 +138,7 @@ type Consultation = {
   id: string;
   documento_tipo: string;
   documento_mascarado: string;
+  nome: string | null;
   iniciado_em: string;
   status: string;
   pasta_disponivel: boolean;
@@ -188,6 +189,22 @@ export function addRecentCnpj(history: string[], cnpj: string): string[] {
   const digits = normalized.replace(/\D/g, '');
   if (!digits) return history;
   return [normalized, ...history.filter(item => item.replace(/\D/g, '') !== digits)].slice(0, 5);
+}
+
+export function filenameFromDisposition(disposition: string | null): string | null {
+  if (!disposition) return null;
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded[1]);
+    } catch {
+      // malformed percent-encoding: fall back to the plain filename below
+    }
+  }
+  const quoted = /filename="([^"]+)"/i.exec(disposition);
+  if (quoted) return quoted[1];
+  const bare = /filename=([^;\s]+)/i.exec(disposition);
+  return bare ? bare[1] : null;
 }
 
 export function movePdfInOrder(files: string[], filename: string, targetIndex: number): string[] {
@@ -426,6 +443,7 @@ export function Dashboard() {
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
+      const nomeDocumento = findDirectoryName(document);
       const response = await apiFetch('/api/v1/consultas', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -433,6 +451,7 @@ export function Dashboard() {
           documento: document,
           tipo: documentType,
           sites: siteCodes,
+          ...(nomeDocumento ? { nome: nomeDocumento } : {}),
           ...(documentType === 'CPF' && siteCodes.includes('receita_inss_cpf') ? { data_nascimento: birthDate } : {}),
           ...(reuseActiveSession ? { consulta_id: activeConsultationId } : {}),
         }),
@@ -470,6 +489,7 @@ export function Dashboard() {
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
+      const nomeDocumento = findDirectoryName(document);
       const response = await apiFetch('/api/v1/consultas/manual', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -477,6 +497,7 @@ export function Dashboard() {
           documento: document,
           tipo: documentType,
           site: site.codigo,
+          ...(nomeDocumento ? { nome: nomeDocumento } : {}),
           ...(reuseActiveSession ? { consulta_id: activeConsultationId } : {}),
         }),
       });
@@ -542,10 +563,11 @@ export function Dashboard() {
         const payload = await response.json();
         throw new Error(payload.detail || 'Não foi possível baixar os PDFs.');
       }
+      const disposition = response.headers.get('content-disposition');
       const url = URL.createObjectURL(await response.blob());
       const link = window.document.createElement('a');
       link.href = url;
-      link.download = `certidoes_${consultationId.slice(0, 8)}.zip`;
+      link.download = filenameFromDisposition(disposition) ?? `certidoes_${consultationId.slice(0, 8)}.zip`;
       window.document.body.appendChild(link);
       link.click();
       link.remove();
@@ -658,10 +680,11 @@ export function Dashboard() {
         const payload = await response.json();
         throw new Error(payload.detail || 'Não foi possível unir os PDFs.');
       }
+      const disposition = response.headers.get('content-disposition');
       const url = URL.createObjectURL(await response.blob());
       const link = window.document.createElement('a');
       link.href = url;
-      link.download = 'certidoes_unificadas.pdf';
+      link.download = filenameFromDisposition(disposition) ?? 'certidoes_unificadas.pdf';
       window.document.body.appendChild(link);
       link.click();
       link.remove();
@@ -980,7 +1003,7 @@ export function Dashboard() {
                   <article className="recent-item" key={consultation.id}>
                     <div className="recent-top">
                       <div>
-                        <div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}</div>
+                        <div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}{consultation.nome ? ` · ${consultation.nome}` : ''}</div>
                         <div className="recent-time">{new Date(consultation.iniciado_em).toLocaleString('pt-BR')} · {consultation.status}</div>
                       </div>
                       {consultation.arquivos_pdf.some(file => file.valido) && <button className="text-button" type="button" onClick={() => void downloadConsultationZip(consultation.id)}>Baixar ZIP</button>}

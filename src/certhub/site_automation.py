@@ -78,6 +78,8 @@ SITE_FLOWS = {
         "query_023_retry_delay_ms": 60000,
         "query_try_again_retries": 1,
         "query_try_again_retry_delay_ms": 60000,
+        "query_portal_error_retries": 1,
+        "query_portal_error_retry_delay_ms": 2000,
         "latest_second_copy": [
             "datatable-body-row:first-child button[title='Segunda via']",
             "table tbody tr:first-child button[title='Segunda via']",
@@ -98,7 +100,7 @@ SITE_FLOWS = {
         "captcha_hcaptcha": ["div.h-captcha", "iframe[src*='hcaptcha']"],
     },
     "receita_inss_cpf": {
-        "execution_mode": "INTERNO",
+        "execution_mode": "VISÍVEL",
         "file_id": "receita_cpf",
         "url": "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cpf#",
         "document": ["input[placeholder*='CPF' i]", "input[name='cpf']", "input[id*='cpf' i]"],
@@ -133,13 +135,29 @@ SITE_FLOWS = {
         "result_download": ["a:has-text('Baixar Certidão')", "a[href$='.pdf']", "button:has-text('Baixar Certidão')"],
     },
     "inelegibilidade_cnj": {
-        "execution_mode": "INTERNO",
+        "execution_mode": "VISÍVEL",
         "file_id": "cnj_improbidade",
         "url": "https://www.cnj.jus.br/improbidade_adm/consultar_requerido.php?validar=form",
-        "document": ["#num_cpf_cnpj"],
-        "search": ["#btnPesquisarRequerido"],
-        "submit": ["#btnCertidaoNegativa"],
-        "positive_result": ["#btnCertidaoPositiva"],
+        "document": [
+            "#num_cpf_cnpj",
+            "input[name*='cpf' i]",
+            "input[id*='cpf' i]",
+            "input[name*='cnpj' i]",
+            "input[id*='cnpj' i]",
+            "input[type='text']",
+        ],
+        # O portal só revela o botão "Gerar Certidão Negativa" depois que
+        # "Pesquisar" executa a consulta e a tabela de resultados é renderizada.
+        "search": [
+            "input[value='Pesquisar']",
+            "input[type='submit'][value*='Pesquisar' i]",
+            "button:has-text('Pesquisar')",
+        ],
+        "submit": [
+            "#btnCertidaoNegativa",
+            "input[value*='Gerar Certidão Negativa' i]",
+            "button:has-text('Gerar Certidão Negativa')",
+        ],
         "format_document": True,
         "captcha_image": ["img[src*='captcha' i]"],
         "captcha_input": ["input[name='captcha']"],
@@ -167,7 +185,7 @@ SITE_FLOWS = {
         "result_url": "/comprovante",
     },
     "tcu_inidoneos": {
-        "execution_mode": "INTERNO",
+        "execution_mode": "VISÍVEL",
         "file_id": "tcu_licitantes",
         "url": "https://certidoes.apps.tcu.gov.br/emitir-certidao-inidoneos",
         "document": ["input[type='text']", "input[name='cpfCnpj']", "input[id*='cpfCnpj' i]"],
@@ -182,6 +200,11 @@ SITE_FLOWS = {
         "document": ["#Cnpj", "input[name='Cnpj']", "input[id*='cnpj' i]", "input[name*='cnpj' i]"],
         "submit": ["input[value='Consultar']", "button:has-text('Consultar')"],
         "result_notice": ["#btnMaisInfo", "#GerarPDF", "text=Situação Atual"],
+        "token_error_notice": [
+            "text=Impedido por proteção Captcha",
+            "text=Erro na validação do Token",
+        ],
+        "token_error_retries": 1,
         "more_info": ["#btnMaisInfo", "button:has-text('Mais informações')", "a:has-text('Mais informações')"],
         "more_info_loading": [
             "#btnMaisInfo ~ .fa-spin",
@@ -272,6 +295,59 @@ def _apply_certidoes_rules(flows: dict[str, dict]) -> dict[str, dict]:
 
 
 SITE_FLOWS = _apply_certidoes_rules(SITE_FLOWS)
+
+# Ordem oficial das certidões de CNPJ (a linha de CPF fica de fora):
+# 1 SICAF, 2 RECEITA CNPJ, 3 FGTS, 4 CNDT, 5 INELEGIBILIDADE/CNJ,
+# 6 CEIS/CGU, 7 CARTÃO CNPJ, 8 TCU, 9 SIMPLES NACIONAL.
+CNPJ_CERTIDAO_ORDER: dict[str, int] = {
+    "sicaf": 1,
+    "receita_inss_cnpj": 2,
+    "fgts": 3,
+    "cndt": 4,
+    "inelegibilidade_cnj": 5,
+    "ceis_cgu": 6,
+    "cartao_cnpj": 7,
+    "tcu_inidoneos": 8,
+    "simples_nacional": 9,
+}
+
+
+def _flow_code_for(site_code: str) -> str:
+    return _SITE_FLOW_ALIASES.get(site_code, site_code)
+
+
+def output_pdf_name(site_code: str, documento_tipo: str | None) -> str:
+    """Nome canônico do PDF de um portal: `{n}_{file_id}.pdf` nas consultas de CNPJ.
+
+    A numeração segue a ordem oficial das certidões de CNPJ; consultas de CPF e a
+    certidão de CPF mantêm o nome `{file_id}.pdf` sem prefixo.
+    """
+    flow_code = _flow_code_for(site_code)
+    flow = SITE_FLOWS.get(flow_code, {})
+    file_id = flow.get("file_id", flow_code)
+    number = CNPJ_CERTIDAO_ORDER.get(flow_code)
+    if number is not None and str(documento_tipo or "").strip().upper() == "CNPJ":
+        return f"{number}_{file_id}.pdf"
+    return f"{file_id}.pdf"
+
+
+def resolve_site_pdf(directory: Path, site_code: str, documento_tipo: str | None) -> Path | None:
+    """Localiza o PDF de um portal aceitando o nome numerado e o legado `{file_id}.pdf`."""
+    flow_code = _flow_code_for(site_code)
+    file_id = SITE_FLOWS.get(flow_code, {}).get("file_id", flow_code)
+    expected = directory / output_pdf_name(site_code, documento_tipo)
+    if expected.is_file():
+        return expected
+    legacy = directory / f"{file_id}.pdf"
+    if legacy.is_file():
+        return legacy
+    matches = sorted(
+        (candidate for candidate in directory.glob(f"*{file_id}.pdf") if candidate.is_file()),
+        key=lambda candidate: candidate.name.casefold(),
+    )
+    return matches[0] if matches else None
+
+
 _VISIBLE_BROWSER_CONDITION = threading.Condition()
 _VISIBLE_BROWSER_EXCLUSIVE = False
 _VISIBLE_CNPJ_CAPTCHA_TABS = 0
@@ -577,8 +653,18 @@ def _prepare_site_entry(page, flow: dict) -> None:
         return
     entry_locator = _visible_locator(page, entry_selectors)
     if entry_locator is not None:
-        entry_locator.click()
-        page.wait_for_timeout(250)
+        _click_with_retry(page, entry_locator)
+
+
+def _wait_for_locator_after_refresh(page, flow: dict, selectors: list[str], timeout_ms: int = 15000):
+    locator = _wait_for_visible_locator(page, selectors, timeout_ms=timeout_ms)
+    if locator is not None:
+        return locator
+
+    page.goto(flow["url"], wait_until="domcontentloaded", timeout=60000)
+    _dismiss_cookie_consent(page)
+    _prepare_site_entry(page, flow)
+    return _wait_for_visible_locator(page, selectors, timeout_ms=timeout_ms)
 
 
 def _dismiss_cookie_consent(page, timeout_ms: int = 0) -> None:
@@ -599,13 +685,49 @@ def _dismiss_cookie_consent(page, timeout_ms: int = 0) -> None:
         selectors,
     )
     if consent is not None:
-        consent.click()
+        _click_with_retry(page, consent)
 
 
 def _route_matches_url_fragment(url: str, fragment: str) -> bool:
     route = url.split("#", 1)[-1].split("?", 1)[0].rstrip("/")
     expected = fragment.split("?", 1)[0].rstrip("/")
     return bool(expected) and route.endswith(expected)
+
+
+def _click_with_retry(page, locator):
+    for attempt in range(2):
+        page_url = page.url
+        body_text = page.locator("body").inner_text()
+        try:
+            locator.click()
+        except PlaywrightTimeoutError as error:
+            if attempt:
+                raise SiteAutomationError("O clique no portal falhou após uma nova tentativa.") from error
+            page.wait_for_timeout(2000)
+            if (
+                page.url != page_url
+                or page.locator("body").inner_text() != body_text
+                or not locator.is_visible()
+            ):
+                raise
+            continue
+        page.wait_for_timeout(2000)
+        return
+
+
+def _install_portal_dialog_handler(page, site_code: str, on_status: StatusHandler) -> None:
+    def close_blocking_dialog(dialog) -> None:
+        if dialog.type == "alert":
+            dialog.accept()
+        else:
+            dialog.dismiss()
+        on_status(
+            site_code,
+            "rodando",
+            "Uma janela de diálogo do portal foi fechada para liberar a consulta.",
+        )
+
+    page.on("dialog", close_blocking_dialog)
 
 
 def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
@@ -660,7 +782,7 @@ def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
     consult_button = _visible_locator(page, flow["submit"])
     if consult_button is None:
         raise SiteAutomationError("Botão Consultar do FGTS não localizado.")
-    consult_button.click()
+    _click_with_retry(page, consult_button)
 
     deadline = time.monotonic() + 25000 / 1000
     certificate_link = None
@@ -674,12 +796,12 @@ def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
         page.wait_for_timeout(250)
     if certificate_link is None:
         raise SiteAutomationError("O FGTS não apresentou link para o Certificado de Regularidade.")
-    certificate_link.click()
+    _click_with_retry(page, certificate_link)
 
     visualize_button = _wait_for_visible_locator(page, flow["visualize"], timeout_ms=10000)
     if visualize_button is None:
         raise SiteAutomationError("Botão Visualizar do certificado FGTS não localizado.")
-    visualize_button.click()
+    _click_with_retry(page, visualize_button)
 
     print_button = _wait_for_visible_locator(page, flow["print"], timeout_ms=10000)
     if print_button is None:
@@ -688,7 +810,7 @@ def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
     # that page directly instead of opening a native Save As dialog, which
     # would detach the browser flow and leave the consultation waiting.
     page.evaluate("window.print = () => {}; ")
-    print_button.click()
+    _click_with_retry(page, print_button)
     page.pdf(path=str(target), format="A4", print_background=True, prefer_css_page_size=True)
     _validate_pdf_file(target, "FGTS")
 
@@ -706,7 +828,7 @@ def _click_required(page, selectors: list[str], error_message: str):
     locator = _wait_for_visible_locator(page, selectors)
     if locator is None:
         raise SiteAutomationError(error_message)
-    locator.click()
+    _click_with_retry(page, locator)
     return locator
 
 
@@ -808,7 +930,7 @@ def _download_from_click(page, locator, target: Path, site_name: str, timeout_ms
     try:
         try:
             with page.expect_download(timeout=timeout_ms) as download_info:
-                locator.click()
+                _click_with_retry(page, locator)
             download_info.value.save_as(target)
         except PlaywrightTimeoutError as error:
             for response in reversed(responses):
@@ -893,8 +1015,6 @@ def _run_receita_cnpj_macro(
 
         def retryable_portal_error(message: str) -> _RetryableReceitaQueryError | None:
             normalized_message = message.casefold()
-            if "023" not in normalized_message and "please try again" not in normalized_message:
-                return None
             safe_feedback = _safe_error_detail(RuntimeError(message)).partition(": ")[2]
             route = str(page.url).split("#", 1)[-1].split("?", 1)[0].rstrip("/")
             safe_route = _safe_error_detail(RuntimeError(route)).partition(": ")[2]
@@ -904,8 +1024,14 @@ def _run_receita_cnpj_macro(
                     "Receita CNPJ: portal oficial retornou erro 023. "
                     f"Mensagem oficial: {safe_feedback}. Nenhum PDF foi emitido.",
                 )
+            if "please try again" not in normalized_message and (
+                "não foi possível concluir" not in normalized_message
+                and "nao foi possivel concluir" not in normalized_message
+            ):
+                return None
+            reason = "try_again" if "please try again" in normalized_message else "portal_error"
             return _RetryableReceitaQueryError(
-                "try_again",
+                reason,
                 "Receita CNPJ: o portal oficial solicitou tentar novamente. "
                 f"Mensagem oficial: {safe_feedback}. Rota atual: {safe_route or '(sem rota)'}. "
                 "Nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada.",
@@ -919,6 +1045,8 @@ def _run_receita_cnpj_macro(
                 captcha_handled = _handle_visible_captcha_if_present(
                     page, "receita_inss_cnpj", flow, on_status or (lambda *_args: None), on_captcha
                 )
+            if _route_matches_url_fragment(page.url, fragment) or stage_is_visible(page):
+                return
             error_notice = _visible_locator(page, flow.get("query_error", []))
             if error_notice is not None:
                 try:
@@ -932,8 +1060,6 @@ def _run_receita_cnpj_macro(
                     "Receita CNPJ: o portal oficial informou que não foi possível concluir a consulta. "
                     "Nenhum PDF foi emitido."
                 )
-            if _route_matches_url_fragment(page.url, fragment) or stage_is_visible(page):
-                return
             feedback = _visible_locator(page, flow.get("query_feedback", []))
             if feedback is not None:
                 try:
@@ -960,9 +1086,17 @@ def _run_receita_cnpj_macro(
         raise SiteAutomationError(timeout_message)
 
     _dismiss_cookie_consent(page, timeout_ms=1500)
-    document_locator = _wait_for_visible_locator(page, flow["document"], timeout_ms=15000)
+    document_locator = _wait_for_locator_after_refresh(
+        page,
+        flow,
+        flow["document"],
+        timeout_ms=flow.get("document_timeout_ms", 15000),
+    )
     if document_locator is None:
-        raise SiteAutomationError("Receita CNPJ: campo CNPJ não localizado na página de consulta.")
+        raise SiteAutomationError(
+            "Receita CNPJ: campo CNPJ não localizado mesmo após atualizar a página; "
+            "verifique se uma janela de diálogo está bloqueando o portal ou se o formulário mudou."
+        )
     _dismiss_cookie_consent(page)
     document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
 
@@ -976,22 +1110,47 @@ def _run_receita_cnpj_macro(
             stage_is_visible,
             stage_name: str,
         ) -> None:
-            consult_button = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
-            if consult_button is None:
-                raise SiteAutomationError(
-                    f"Receita CNPJ: botão Consultar Certidão não localizado na etapa {stage_name}."
-                )
-            _dismiss_cookie_consent(page)
-            consult_button.click()
-            try:
-                wait_for_query_stage(
-                    page, fragment, timeout_ms, timeout_message, stage_is_visible
-                )
-            except _RetryableReceitaQueryError as error:
-                raise SiteAutomationError(
-                    f"{error} Repetição automática desativada no modo assistido; "
-                    "nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada."
-                ) from error
+            retries = {
+                "023": max(0, int(flow.get("query_023_retries", 2))),
+                "try_again": max(0, int(flow.get("query_try_again_retries", 1))),
+                "portal_error": max(0, int(flow.get("query_portal_error_retries", 1))),
+            }
+            delays_ms = {
+                "023": max(0, int(flow.get("query_023_retry_delay_ms", 60000))),
+                "try_again": max(0, int(flow.get("query_try_again_retry_delay_ms", 60000))),
+                "portal_error": max(0, int(flow.get("query_portal_error_retry_delay_ms", 2000))),
+            }
+            attempts = {reason: 0 for reason in retries}
+            while True:
+                consult_button = _wait_for_visible_locator(page, flow["consult"], timeout_ms=15000)
+                if consult_button is None:
+                    raise SiteAutomationError(
+                        f"Receita CNPJ: botão Consultar Certidão não localizado na etapa {stage_name}."
+                    )
+                _dismiss_cookie_consent(page)
+                _click_with_retry(page, consult_button)
+                try:
+                    wait_for_query_stage(
+                        page, fragment, timeout_ms, timeout_message, stage_is_visible
+                    )
+                    return
+                except _RetryableReceitaQueryError as error:
+                    if attempts[error.reason] >= retries[error.reason]:
+                        raise SiteAutomationError(
+                            f"{error} O portal não concluiu a consulta após "
+                            f"{attempts[error.reason] + 1} tentativa(s); "
+                            "nenhuma data foi alterada e nenhuma emissão alternativa foi iniciada."
+                        ) from error
+                    attempts[error.reason] += 1
+                    if on_status is not None:
+                        on_status(
+                            "receita_inss_cnpj",
+                            "rodando",
+                            f"Portal Receita solicitou nova tentativa; clique "
+                            f"{attempts[error.reason] + 1}/{retries[error.reason] + 1} "
+                            f"em {delays_ms[error.reason] // 1000} segundos.",
+                        )
+                    page.wait_for_timeout(delays_ms[error.reason])
 
         click_and_wait_for_assisted_stage(
             flow.get("query_url", "/cnpj/consultar"),
@@ -1020,10 +1179,12 @@ def _run_receita_cnpj_macro(
         retries = {
             "023": max(0, int(flow.get("query_023_retries", 2))),
             "try_again": max(0, int(flow.get("query_try_again_retries", 1))),
+            "portal_error": max(0, int(flow.get("query_portal_error_retries", 1))),
         }
         retry_delays_ms = {
             "023": max(0, int(flow.get("query_023_retry_delay_ms", 60000))),
             "try_again": max(0, int(flow.get("query_try_again_retry_delay_ms", 60000))),
+            "portal_error": max(0, int(flow.get("query_portal_error_retry_delay_ms", 2000))),
         }
         attempts = {reason: 0 for reason in retries}
         while True:
@@ -1031,7 +1192,7 @@ def _run_receita_cnpj_macro(
             if consult_button is None:
                 raise SiteAutomationError("Receita CNPJ: botão Consultar Certidão não localizado.")
             _dismiss_cookie_consent(page)
-            consult_button.click()
+            _click_with_retry(page, consult_button)
 
             try:
                 wait_for_query_stage(
@@ -1053,7 +1214,7 @@ def _run_receita_cnpj_macro(
                     raise SiteAutomationError(
                         "Receita CNPJ: botão da segunda consulta não localizado na etapa /cnpj/consultar."
                     )
-                consult_again.click()
+                _click_with_retry(page, consult_again)
 
                 wait_for_query_stage(
                     page,
@@ -1119,13 +1280,11 @@ def _run_cndt_macro(page, flow: dict, document: str, target: Path, on_status, on
             "ou o campo CPF/CNPJ mudou; nenhuma emissão foi iniciada."
         )
     document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
-    _required_locator(page, flow["submit"], "CNDT: botão Emitir Certidão não localizado.")
+    submit_btn = _required_locator(page, flow["submit"], "CNDT: botão Emitir Certidão não localizado.")
+    _click_with_retry(page, submit_btn)
 
     page.bring_to_front()
-    on_status("cndt", "aguardando_captcha", None)
-    answer = on_captcha("cndt", "imagem", None, None)
-    if answer is None:
-        raise SiteAutomationError("CNDT: o operador não confirmou a emissão dentro do prazo de cinco minutos.")
+    on_status("cndt", "aguardando_captcha", "Captcha apareceu na aba do TST. Resolva o CAPTCHA e clique em 'Emitir Certidão' para gerar o PDF.")
 
     _wait_for_manual_pdf(
         page,
@@ -1133,7 +1292,7 @@ def _run_cndt_macro(page, flow: dict, document: str, target: Path, on_status, on
         "cndt",
         "CNDT",
         on_status,
-        f"Na aba oficial do TST, conclua a emissão e salve como {target.name} na pasta mostrada no card 'Pasta da sessão'.",
+        f"Resolva o CAPTCHA, clique em 'Emitir Certidão' e salve/baixe o PDF como {target.name} na pasta mostrada no card 'Pasta da sessão'.",
     )
 
 
@@ -1150,7 +1309,7 @@ def _run_cgu_macro(page, flow: dict, document: str, target: Path, on_status, on_
         raise SiteAutomationError("CGU: seleção da Certidão Negativa Correcional não encontrada.")
     label = page.locator("label:has-text('Certidão Negativa Correcional')").first
     if label.count() and label.is_visible():
-        label.click()
+        _click_with_retry(page, label)
     else:
         checkbox.check()
     document_locator = _wait_for_visible_locator(page, flow["document"])
@@ -1216,27 +1375,53 @@ def _run_simples_nacional_macro(page, flow: dict, document: str, target: Path, o
         raise SiteAutomationError("Simples Nacional: campo CNPJ não localizado.")
     document_locator.fill(re.sub(r"\D", "", document))
     _handle_visible_captcha_if_present(page, "simples_nacional", flow, on_status, on_captcha)
-    _click_required(page, flow["submit"], "Simples Nacional: botão Consultar não localizado.")
-    captcha_handled = _handle_visible_captcha_if_present(
-        page, "simples_nacional", flow, on_status, on_captcha
-    )
-    result_deadline = time.monotonic() + flow.get("result_timeout_ms", 20000) / 1000
+    captcha_handled = False
     result_found = False
-    while time.monotonic() < result_deadline:
-        if _visible_locator(page, flow["result_notice"]) is not None:
-            result_found = True
-            break
-        if not captcha_handled:
-            captcha_handled = _handle_visible_captcha_if_present(
-                page, "simples_nacional", flow, on_status, on_captcha
-            )
-        if not captcha_handled and _has_hcaptcha_frame(page):
-            if flow.get("execution_mode") == "INTERNO":
-                raise SiteAutomationError(
-                    "Simples Nacional: a Receita carregou um iframe hCaptcha durante a consulta "
-                    "headless; a consulta foi interrompida sem tentar resolver ou contornar o desafio."
+    token_error_retries = max(0, int(flow.get("token_error_retries", 1)))
+    token_error_attempts = 0
+    while True:
+        _click_required(page, flow["submit"], "Simples Nacional: botão Consultar não localizado.")
+        captcha_handled = _handle_visible_captcha_if_present(
+            page, "simples_nacional", flow, on_status, on_captcha
+        ) or captcha_handled
+        retry_requested = False
+        result_deadline = time.monotonic() + flow.get("result_timeout_ms", 20000) / 1000
+        while time.monotonic() < result_deadline:
+            if _visible_locator(page, flow["result_notice"]) is not None:
+                result_found = True
+                break
+            token_error = _visible_locator(page, flow.get("token_error_notice", []))
+            if token_error is not None:
+                if token_error_attempts >= token_error_retries:
+                    raise SiteAutomationError(
+                        "Simples Nacional: a Receita rejeitou novamente o token do CAPTCHA "
+                        "após consultar. Nenhum PDF foi emitido."
+                    )
+                token_error_attempts += 1
+                if on_status is not None:
+                    on_status(
+                        "simples_nacional",
+                        "rodando",
+                        "A Receita rejeitou o token do CAPTCHA; tentando Consultar novamente.",
+                    )
+                retry_requested = True
+                break
+            if not captcha_handled:
+                captcha_handled = _handle_visible_captcha_if_present(
+                    page, "simples_nacional", flow, on_status, on_captcha
                 )
-        page.wait_for_timeout(250)
+            if not captcha_handled and _has_hcaptcha_frame(page):
+                if flow.get("execution_mode") == "INTERNO":
+                    raise SiteAutomationError(
+                        "Simples Nacional: a Receita carregou um iframe hCaptcha durante a consulta "
+                        "headless; a consulta foi interrompida sem tentar resolver ou contornar o desafio."
+                    )
+            page.wait_for_timeout(250)
+        if result_found:
+            break
+        if retry_requested:
+            continue
+        break
     if not result_found:
         if captcha_handled and _has_hcaptcha_frame(page):
             raise SiteAutomationError(
@@ -1249,7 +1434,7 @@ def _run_simples_nacional_macro(page, flow: dict, document: str, target: Path, o
         )
     more_info = _visible_locator(page, flow["more_info"])
     if more_info is not None:
-        more_info.click()
+        _click_with_retry(page, more_info)
         page.wait_for_timeout(flow.get("more_info_min_wait_ms", 3000))
         loading_deadline = time.monotonic() + flow.get("more_info_timeout_ms", 30000) / 1000
         loading_cleared_at = None
@@ -1317,40 +1502,24 @@ def _fgts_portal_error(page) -> str | None:
 
 
 def _prepare_site_submission(
-    page,
-    flow: dict,
-    site_code: str,
-    document: str,
-    on_status: StatusHandler,
-    on_captcha: CaptchaHandler,
+    page, flow: dict, site_code: str
 ):
-    if site_code != "inelegibilidade_cnj":
-        submit_locator = _visible_locator(page, flow["submit"])
+    if site_code == "inelegibilidade_cnj":
+        # Fluxo do portal: preencher o documento → Pesquisar → aguardar a tabela
+        # de resultados, que é quem libera o botão Gerar Certidão Negativa.
+        search_selectors = flow.get("search", [])
+        search_locator = _visible_locator(page, search_selectors) if search_selectors else None
+        if search_locator is not None:
+            _click_with_retry(page, search_locator)
+        submit_locator = _wait_for_visible_locator(page, flow["submit"])
         if submit_locator is None:
-            raise SiteAutomationError("Botão de emissão não localizado; o portal pode ter alterado o formulário.")
+            raise SiteAutomationError("O CNJ não disponibilizou o botão Gerar Certidão Negativa.")
         return submit_locator
 
-    search_locator = _visible_locator(page, flow["search"])
-    if search_locator is None:
-        raise SiteAutomationError("Botão Pesquisar do CNJ não localizado.")
-    search_locator.click()
-    try:
-        page.wait_for_function(
-            """() => ['btnCertidaoNegativa', 'btnCertidaoPositiva'].some(id => {
-              const element = document.getElementById(id);
-              return element && (element.offsetWidth > 0 || element.offsetHeight > 0);
-            })""",
-            timeout=30000,
-        )
-    except PlaywrightTimeoutError as error:
-        raise SiteAutomationError("A pesquisa CNJ não apresentou uma opção de certidão em 30 segundos.") from error
-
-    negative_button = _visible_locator(page, flow["submit"])
-    if negative_button is not None:
-        return negative_button
-    if _visible_locator(page, flow["positive_result"]):
-        raise SiteAutomationError("O CNJ apresentou opção de certidão positiva; a emissão negativa não foi iniciada.")
-    raise SiteAutomationError("O CNJ não disponibilizou o botão de certidão negativa após a pesquisa.")
+    submit_locator = _visible_locator(page, flow["submit"])
+    if submit_locator is None:
+        raise SiteAutomationError("Botão de emissão não localizado; o portal pode ter alterado o formulário.")
+    return submit_locator
 
 
 def _handle_human_captcha(
@@ -1441,7 +1610,10 @@ def run_site(
         else resolve_project_path(output_root)
     )
     target_root.mkdir(parents=True, exist_ok=True)
-    target = target_root / f"{flow.get('file_id', site_code)}.pdf"
+    target = target_root / output_pdf_name(
+        site_code,
+        "CNPJ" if len(re.sub(r"\D", "", document)) == 14 else "CPF",
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     browser = None
     context = None
@@ -1483,6 +1655,8 @@ def run_site(
             def collect_pdf_response(response):
                 pdf_responses.append(response)
 
+            if site_code in {"receita_inss_cnpj", "inelegibilidade_cnj"}:
+                _install_portal_dialog_handler(page, site_code, on_status)
             page.on("response", collect_pdf_response)
             page.goto(flow["url"], wait_until="domcontentloaded", timeout=60000)
             _dismiss_cookie_consent(page)
@@ -1536,9 +1710,17 @@ def run_site(
                 _validate_pdf_file(target, "FGTS")
                 return _build_pdf_result(site_code, flow, target)
 
-            document_locator = _wait_for_visible_locator(page, flow["document"])
+            document_locator = _wait_for_locator_after_refresh(
+                page,
+                flow,
+                flow["document"],
+                timeout_ms=flow.get("document_timeout_ms", 15000),
+            )
             if document_locator is None:
-                raise SiteAutomationError("Campo CPF/CNPJ não localizado; o portal pode ter alterado o formulário.")
+                raise SiteAutomationError(
+                    "Campo CPF/CNPJ não localizado mesmo após atualizar a página; "
+                    "verifique se uma janela de diálogo está bloqueando o portal ou se o formulário mudou."
+                )
             document_value = re.sub(r"\D", "", document) if flow.get("digits_only") else _formatted_document(document) if flow.get("format_document") else document
             document_locator.fill(document_value)
 
@@ -1551,14 +1733,14 @@ def run_site(
                 _handle_human_captcha(page, site_code, flow, captcha, on_captcha)
 
             submit_locator = _prepare_site_submission(
-                page, flow, site_code, document, on_status, on_captcha
+                page, flow, site_code
             )
 
             downloaded = None
             for submit_attempt in range(2):
                 try:
                     with page.expect_download(timeout=12000) as download_info:
-                        submit_locator.click()
+                        _click_with_retry(page, submit_locator)
                     downloaded = download_info.value
                     break
                 except PlaywrightTimeoutError:

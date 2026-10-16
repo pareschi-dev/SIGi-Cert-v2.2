@@ -4,14 +4,15 @@ Os dez portais estão roteados para fluxos Playwright. Os fluxos só retornam su
 
 | Portal | Modo definido | Estado da integração |
 |---|---|---|
-| Receita CNPJ | VISÍVEL | Usa o Edge/Chrome do operador via CDP. A macro preenche o CNPJ, clica em “Consultar Certidão” nas duas etapas sem alterar as datas e baixa a segunda via mais recente. Após cada clique, a macro prioriza confirmar a próxima etapa esperada; só para sem repetir o envio se o portal solicitar nova tentativa e não avançar. |
+| Receita CNPJ | VISÍVEL | Usa o Edge/Chrome do operador via CDP. A macro preenche o CNPJ, clica em “Consultar Certidão” nas duas etapas sem alterar as datas e baixa a segunda via mais recente. Se o portal retornar erro e não avançar, a macro tenta novamente dentro do limite configurado; antes de falhar por falta do campo, atualiza a página uma vez. Diálogos nativos que bloqueiem Receita CNPJ ou CNJ são fechados automaticamente. |
 | FGTS/CRF | VISÍVEL | Abre a aba do operador via CDP, executa consulta/visualização, abre a página oficial de impressão e gera automaticamente o PDF na pasta da consulta. |
-| CNJ | INTERNO | Pesquisa e emite somente certidão negativa; resultado positivo falha explicitamente. |
-| Receita CPF | INTERNO | Solicita CPF e data de nascimento, percorre consulta/resultado e baixa segunda via. |
+| CNJ | VISÍVEL | Preenche CPF/CNPJ, clica em “Pesquisar” e aguarda a tabela de resultados, que é o que libera o botão “Gerar Certidão Negativa”; só então emite e baixa. Se o campo não aparecer, atualiza a página uma vez e verifica novamente antes de encerrar. |
+| Receita CPF | VISÍVEL | Solicita CPF e data de nascimento, percorre consulta/resultado e baixa segunda via. |
 | CNDT | VISÍVEL/CAPTCHA | Abre no Chrome via CDP, pausa para CAPTCHA, retoma emissão e baixa PDF. |
 | CGU | VISÍVEL/CAPTCHA | Seleciona ente privado/certidão, consulta, trata CAPTCHA e baixa o resultado; sessão autenticada pode ser exigida pelo portal. |
+| Simples Nacional | VISÍVEL | Se o portal indicar “Erro na validação do Token” do CAPTCHA, clica em “Consultar” novamente uma vez; não resolve nem contorna o CAPTCHA automaticamente. |
 | Comprovante CNPJ | VISÍVEL/CAPTCHA | Preenche CNPJ, aguarda hCaptcha/resultado e imprime a página oficial em PDF. |
-| TCU | INTERNO | Alterna para CPF quando necessário, emite, aguarda e baixa a certidão. |
+| TCU | VISÍVEL | Alterna para CPF quando necessário, emite, aguarda e baixa a certidão. |
 | Simples Nacional | VISÍVEL | Consulta CNPJ, aguarda Situação Atual, abre “Mais informações”, espera pelo menos 3 segundos e até o indicador de carregamento desaparecer antes de gerar o PDF. |
 | SICAF | TOKEN | Aguarda autenticação por certificado/token e confirmação do operador com a certidão aberta; gera PDF da página oficial. |
 
@@ -21,7 +22,29 @@ Os dez portais estão roteados para fluxos Playwright. Os fluxos só retornam su
 - O CAPTCHA deve ser resolvido por uma pessoa no portal oficial.
 - Portais VISÍVEL, VISÍVEL/CAPTCHA e TOKEN usam o navegador do operador por CDP (`CERTHUB_CDP_URL`, padrão `http://127.0.0.1:9222`).
 - Se o seletor, o fluxo ou o download esperado não existir, marcar erro; não declarar sucesso por abrir o portal.
+- Macros automáticos aguardam 2 segundos após cada clique bem-sucedido. Se um clique falhar antes de a página avançar, aguardam 2 segundos e tentam novamente uma única vez; não repetem quando URL, conteúdo ou visibilidade indicarem avanço.
 
 ## Arquivos
 
 Cada consulta cria uma pasta `{documento}_{YYYY-MM-DD}_{HH-MM-SS}` em Downloads. Os PDFs usam o ID do portal como nome e ficam diretamente nessa pasta. Nenhum wrapper legado pode fabricar PDF ou retornar sucesso sem obter o arquivo oficial, validar `%PDF-` e calcular SHA-256.
+
+Quando o documento é reconhecido na aba “Empresas e pessoas”, o nome da empresa (ou da pessoa) vai junto na consulta e aparece no “Baixar ZIP”: o arquivo baixa como `certidoes_{nome}_{AAAAMMDD_HHMMSS}.zip` e as certidões dentro dele ficam `{nome} - {arquivo}`. O PDF unificado (“Unir PDFs”) também leva o nome no download: `certidoes_unificadas_{nome}.pdf`. O nome é validado na API (somente letras, dígitos e pontuação segura para arquivo) e sanitizado de novo ao montar o ZIP; os PDFs na pasta de trabalho continuam com o nome canônico `{arquivo}`. Sem nome reconhecido, o ZIP mantém o formato antigo `certidoes_{AAAAMMDD_HHMMSS}.zip`.
+
+### Número de ordem nas certidões de CNPJ
+
+Em consultas de CNPJ, cada PDF ganha o número da ordem oficial na frente do nome, seguindo a tabela de referência do operador (SICAF → Receita CNPJ → FGTS → CNDT → CNJ → CGU → Cartão CNPJ → TCU → Simples Nacional); a certidão de CPF fica de fora da numeração:
+
+| Ordem | Arquivo |
+|---|---|
+| 1 | `1_compras_gov.pdf` |
+| 2 | `2_receita_cnpj.pdf` |
+| 3 | `3_fgts_crf.pdf` |
+| 4 | `4_cndt.pdf` |
+| 5 | `5_cnj_improbidade.pdf` |
+| 6 | `6_cgu_certidoes.pdf` |
+| 7 | `7_receita_cnpj_comprovante.pdf` |
+| 8 | `8_tcu_licitantes.pdf` |
+| 9 | `9_simples_nacional.pdf` |
+| — | `receita_cpf.pdf` (sem número) |
+
+O número é o que ordena os arquivos no painel, no ZIP e no PDF unificado, mesmo que os portais terminem fora de ordem. Consultas de CPF mantêm os nomes sem número (`{site_id}.pdf`). Pastas antigas continuam legíveis: a API aceita o nome numerado e o `{site_id}.pdf` legado ao localizar o PDF de cada portal.

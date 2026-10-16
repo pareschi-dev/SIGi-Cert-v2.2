@@ -7,6 +7,7 @@ import {
   Dashboard,
   movePdfInOrder,
   SelectionActionBar,
+  filenameFromDisposition,
 } from './Dashboard';
 
 describe('Dashboard rendering', () => {
@@ -154,5 +155,33 @@ describe('PDF merge ordering', () => {
     const files = ['a.pdf', 'b.pdf'];
     expect(movePdfInOrder(files, 'missing.pdf', 0)).toBe(files);
     expect(movePdfInOrder(files, 'a.pdf', 4)).toBe(files);
+  });
+});
+
+describe('Download filename from Content-Disposition (ZIP e PDF unificado)', () => {
+  it('prefers the UTF-8 filename sent by the API', () => {
+    const disposition =
+      'attachment; filename="certidoes_SERVICO AUTONOMO.zip"; filename*=UTF-8\'\'certidoes_SERVI%C3%87O%20AUT%C3%94NOMO_20261014_103000.zip';
+
+    expect(filenameFromDisposition(disposition)).toBe(
+      'certidoes_SERVIÇO AUTÔNOMO_20261014_103000.zip',
+    );
+  });
+
+  it("reads the lowercase utf-8'' form emitted by Starlette's FileResponse", () => {
+    const disposition =
+      "attachment; filename*=utf-8''certidoes_unificadas_SERVI%C3%87O%20AUT%C3%94NOMO.pdf";
+
+    expect(filenameFromDisposition(disposition)).toBe(
+      'certidoes_unificadas_SERVIÇO AUTÔNOMO.pdf',
+    );
+  });
+
+  it('reads plain quoted filenames and tolerates a missing header', () => {
+    expect(filenameFromDisposition('attachment; filename="certidoes_20261014_103000.zip"')).toBe(
+      'certidoes_20261014_103000.zip',
+    );
+    expect(filenameFromDisposition('attachment')).toBeNull();
+    expect(filenameFromDisposition(null)).toBeNull();
   });
 });

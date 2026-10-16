@@ -44,6 +44,12 @@ export const companyDirectory: DirectoryEntry[] = [
   { name: 'SERVIÇO AUTÔNOMO DE ÁGUA E ESGOTO - (SAAE) - SÃO MATEUS', document: '27.998.368/0001-47', type: 'CNPJ' },
 ];
 
+export function findDirectoryName(document: string): string | undefined {
+  const digits = document.replace(/\D/g, '');
+  if (!digits) return undefined;
+  return companyDirectory.find(entry => entry.document.replace(/\D/g, '') === digits)?.name;
+}
+
 export function filterDirectoryEntries(entries: DirectoryEntry[], query: string): DirectoryEntry[] {
   const normalizedQuery = query.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
   if (!normalizedQuery) return entries;

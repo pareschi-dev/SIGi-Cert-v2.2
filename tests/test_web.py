@@ -4,7 +4,7 @@ import threading
 import zipfile
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -109,7 +109,7 @@ def test_manual_portal_session_opens_link_without_running_automation(monkeypatch
     assert response.status_code == 201
     body = response.json()
     assert body["url"] == "https://cndt-certidao.tst.jus.br/"
-    assert body["nome_pdf"] == "cndt.pdf"
+    assert body["nome_pdf"] == "4_cndt.pdf"
     assert body["status"] == "aguardando_manual"
     assert body["consulta"]["sites"][0]["status"] == "aguardando_manual"
     assert Path(body["pasta_destino"]).is_dir()
@@ -117,7 +117,7 @@ def test_manual_portal_session_opens_link_without_running_automation(monkeypatch
 
     writer = PdfWriter()
     writer.add_blank_page(width=300, height=400)
-    with (Path(body["pasta_destino"]) / "cndt.pdf").open("wb") as pdf_file:
+    with (Path(body["pasta_destino"]) / body["nome_pdf"]).open("wb") as pdf_file:
         writer.write(pdf_file)
 
     completed = client.get(f"/api/v1/consultas/{body['consulta_id']}").json()["consulta"]
@@ -200,7 +200,7 @@ def test_each_captcha_portal_starts_its_own_manual_session(monkeypatch, tmp_path
         "cndt", "ceis_cgu", "cartao_cnpj", "sicaf",
     }
     assert {session["nome_pdf"] for session in sessions} == {
-        "cndt.pdf", "cgu_certidoes.pdf", "receita_cnpj_comprovante.pdf", "compras_gov.pdf",
+        "4_cndt.pdf", "6_cgu_certidoes.pdf", "7_receita_cnpj_comprovante.pdf", "1_compras_gov.pdf",
     }
     assert len({session["pasta_destino"] for session in sessions}) == 4
     assert submitted == []
@@ -435,7 +435,7 @@ def test_sicaf_uses_separate_manual_token_session(monkeypatch, tmp_path):
 
     assert response.status_code == 201
     assert response.json()["url"] == "https://www3.comprasnet.gov.br/sicaf-web/index.jsf"
-    assert response.json()["nome_pdf"] == "compras_gov.pdf"
+    assert response.json()["nome_pdf"] == "1_compras_gov.pdf"
     assert response.json()["status"] == "aguardando_manual"
 
 
@@ -459,7 +459,7 @@ def test_simples_nacional_manual_fallback_is_available_for_hcaptcha(monkeypatch,
     assert catalog_site["manual_only"] is False
     assert response.status_code == 201
     assert response.json()["url"] == web_module.SITE_FLOWS["simples_nacional"]["url"]
-    assert response.json()["nome_pdf"] == "simples_nacional.pdf"
+    assert response.json()["nome_pdf"] == "9_simples_nacional.pdf"
 
 
 def test_simples_nacional_error_continues_manually_in_same_session(monkeypatch, tmp_path):
@@ -484,11 +484,11 @@ def test_simples_nacional_error_continues_manually_in_same_session(monkeypatch, 
     fallback = client.post(f"/api/v1/consultas/{consultation_id}/sites/simples_nacional/manual")
     assert fallback.status_code == 200
     assert Path(fallback.json()["pasta_destino"]) == original_folder
-    assert fallback.json()["nome_pdf"] == "simples_nacional.pdf"
+    assert fallback.json()["nome_pdf"] == "9_simples_nacional.pdf"
 
     writer = PdfWriter()
     writer.add_blank_page(width=300, height=400)
-    with (original_folder / "simples_nacional.pdf").open("wb") as pdf_file:
+    with (original_folder / fallback.json()["nome_pdf"]).open("wb") as pdf_file:
         writer.write(pdf_file)
 
     completed = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
@@ -864,7 +864,7 @@ def test_workspace_names_are_unique_and_consultation_files_are_isolated(monkeypa
     )
     assert archive.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
-        assert set(zipped.namelist()) == {"receita_cnpj.pdf", "cndt.pdf"}
+        assert set(zipped.namelist()) == {"receita_cnpj.pdf", "4_cndt.pdf"}
     assert (output_root / first.json()["workspace_id"]).is_dir()
     assert (output_root / second.json()["workspace_id"]).is_dir() is False
 
@@ -903,3 +903,245 @@ def test_all_portals_in_one_consultation_share_the_same_flat_download_folder(mon
     assert consultation["status"] == "concluida"
     assert {file.name for file in destination.iterdir()} == {"cnj_improbidade.pdf", "receita_cnpj.pdf"}
     assert all(Path(result["pdf_path"]).parent == destination for result in consultation["resultados_consolidados"])
+
+
+def test_cnpj_pdf_files_are_numbered_in_the_official_order(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+
+    def fake_run_site(consultation_id, site_code, document, on_status, on_captcha, target_root, additional_data=None, **kwargs):
+        target = Path(target_root) / web_module.output_pdf_name(site_code, "CNPJ")
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        with target.open("wb") as handle:
+            pdf.write(handle)
+        pdf.close()
+        return {
+            "site_codigo": site_code,
+            "pdf_path": str(target),
+            "pdf_sha256": "b" * 64,
+            "arquivo": target.name,
+        }
+
+    monkeypatch.setattr(web_module, "run_site", fake_run_site)
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda function, *args: function(*args))
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/v1/consultas",
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            # Seleção fora de ordem de propósito: o número é o que ordena os arquivos.
+            "sites": ["simples_nacional", "receita_inss_cnpj", "fgts"],
+            "nome": "LOC - SERV ESTACIONAMENTOS COLATINA LTDA",
+        },
+    )
+    assert created.status_code == 202
+    consultation_id = created.json()["consulta_id"]
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+
+    assert [item["nome"] for item in consultation["arquivos_pdf"]] == [
+        "2_receita_cnpj.pdf",
+        "3_fgts_crf.pdf",
+        "9_simples_nacional.pdf",
+    ]
+
+    archive = client.get(f"/api/v1/consultas/{consultation_id}/download.zip")
+    assert archive.status_code == 200
+    with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
+        assert zipped.namelist() == [
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 2_receita_cnpj.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 3_fgts_crf.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 9_simples_nacional.pdf",
+        ]
+
+
+def test_cpf_pdf_files_keep_the_canonical_unnumbered_name(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+
+    def fake_run_site(consultation_id, site_code, document, on_status, on_captcha, target_root, additional_data=None, **kwargs):
+        target = Path(target_root) / web_module.output_pdf_name(site_code, "CPF")
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        with target.open("wb") as handle:
+            pdf.write(handle)
+        pdf.close()
+        return {"site_codigo": site_code, "pdf_path": str(target), "pdf_sha256": "c" * 64, "arquivo": target.name}
+
+    monkeypatch.setattr(web_module, "run_site", fake_run_site)
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda function, *args: function(*args))
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/v1/consultas",
+        json={
+            "documento": "123.456.789-09",
+            "tipo": "CPF",
+            "data_nascimento": "1990-01-01",
+            "sites": ["receita_inss_cpf", "tcu_inidoneos"],
+        },
+    )
+    assert created.status_code == 202
+    consultation = client.get(f"/api/v1/consultas/{created.json()['consulta_id']}").json()["consulta"]
+
+    assert {item["nome"] for item in consultation["arquivos_pdf"]} == {"receita_cpf.pdf", "tcu_licitantes.pdf"}
+
+
+def test_zip_download_uses_company_name_in_archive_and_entry_names(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/v1/consultas",
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "sites": ["inelegibilidade_cnj"],
+            "nome": "LOC - SERV ESTACIONAMENTOS COLATINA LTDA",
+        },
+    )
+    assert created.status_code == 202
+    consultation_id = created.json()["consulta_id"]
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+    assert consultation["nome"] == "LOC - SERV ESTACIONAMENTOS COLATINA LTDA"
+
+    destination = Path(consultation["pasta_destino"])
+    for filename in ("receita_cnpj.pdf", "cndt.pdf"):
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        with (destination / filename).open("wb") as handle:
+            pdf.write(handle)
+        pdf.close()
+
+    archive = client.get(f"/api/v1/consultas/{consultation_id}/download.zip")
+    assert archive.status_code == 200
+    assert archive.headers["content-disposition"].startswith(
+        'attachment; filename="certidoes_LOC - SERV ESTACIONAMENTOS COLATINA LTDA_'
+    )
+    with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
+        assert set(zipped.namelist()) == {
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - receita_cnpj.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - cndt.pdf",
+        }
+
+
+def test_zip_download_encodes_accented_company_name(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    client = TestClient(app)
+    company_name = "SERVIÇO AUTÔNOMO DE ÁGUA E ESGOTO - (SAAE) - ARACRUZ"
+
+    created = client.post(
+        "/api/v1/consultas",
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "sites": ["inelegibilidade_cnj"],
+            "nome": company_name,
+        },
+    )
+    consultation_id = created.json()["consulta_id"]
+    destination = Path(created.json()["pasta_destino"])
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=100, height=100)
+    with (destination / "receita_cnpj.pdf").open("wb") as handle:
+        pdf.write(handle)
+    pdf.close()
+
+    archive = client.get(f"/api/v1/consultas/{consultation_id}/download.zip")
+    assert archive.status_code == 200
+    disposition = archive.headers["content-disposition"]
+    assert "filename*=UTF-8''" in disposition
+    encoded = disposition.split("filename*=UTF-8''", 1)[1]
+    decoded = unquote(encoded)
+    assert decoded.startswith(f"certidoes_{company_name}_")
+    assert f'filename="certidoes_{company_name}_"' not in disposition
+    with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
+        assert set(zipped.namelist()) == {f"{company_name} - receita_cnpj.pdf"}
+
+
+def test_consultation_name_rejects_characters_unsafe_for_filenames(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    client = TestClient(app)
+
+    rejected = client.post(
+        "/api/v1/consultas",
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "sites": ["inelegibilidade_cnj"],
+            "nome": 'EMPRESA "X" / SUBPASTA',
+        },
+    )
+
+    assert rejected.status_code == 422
+
+
+def test_manual_portal_session_stores_company_name_for_the_zip(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    client = TestClient(app)
+
+    manual = client.post(
+        "/api/v1/consultas/manual",
+        json={
+            "documento": "12.345.678/0001-95",
+            "tipo": "CNPJ",
+            "site": "cndt",
+            "nome": "PGE - PROJETOS, GERENCIAMENTOS E EMPREENDIMENTOS LTDA",
+        },
+    )
+
+    assert manual.status_code == 201
+    consultation_id = manual.json()["consulta_id"]
+    consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
+    assert consultation["nome"] == "PGE - PROJETOS, GERENCIAMENTOS E EMPREENDIMENTOS LTDA"
+
+
+def test_merged_pdf_download_name_contains_company_name(monkeypatch, tmp_path):
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", tmp_path / "downloads")
+    client = TestClient(app)
+    cases = (
+        ("12.345.678/0001-95", "LOC - SERV ESTACIONAMENTOS COLATINA LTDA"),
+        ("27.108.141/0001-89", "SERVIÇO AUTÔNOMO DE ÁGUA E ESGOTO - (SAAE) - ARACRUZ"),
+    )
+
+    for document, company_name in cases:
+        created = client.post(
+            "/api/v1/consultas",
+            json={
+                "documento": document,
+                "tipo": "CNPJ",
+                "sites": ["inelegibilidade_cnj"],
+                "nome": company_name,
+            },
+        )
+        assert created.status_code == 202
+        session_folder = Path(created.json()["pasta_destino"])
+        for filename in ("first.pdf", "second.pdf"):
+            writer = PdfWriter()
+            writer.add_blank_page(width=100, height=200)
+            with (session_folder / filename).open("wb") as pdf_file:
+                writer.write(pdf_file)
+
+        response = client.post(
+            f"/api/v1/consultas/{created.json()['consulta_id']}/pdf/unir",
+            json={"arquivos": ["first.pdf", "second.pdf"]},
+        )
+
+        assert response.status_code == 200
+        disposition = response.headers["content-disposition"]
+        expected = f"certidoes_unificadas_{company_name}.pdf"
+        if "filename*=" in disposition:
+            encoded = disposition.split("filename*=", 1)[1]
+            actual = unquote(encoded.split("''", 1)[-1])
+        else:
+            actual = disposition.split('filename="', 1)[1].split('"', 1)[0]
+        assert actual == expected
+        assert response.content.startswith(b"%PDF-")
+        assert (session_folder / "certidoes_unificadas.pdf").read_bytes() == response.content

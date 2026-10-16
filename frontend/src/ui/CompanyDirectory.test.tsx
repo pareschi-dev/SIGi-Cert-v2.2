@@ -2,7 +2,20 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Dashboard } from './Dashboard';
-import { companyDirectory, filterDirectoryEntries } from './companyDirectory';
+import { companyDirectory, filterDirectoryEntries, findDirectoryName } from './companyDirectory';
+
+const siteFixture = {
+  codigo: 'receita_inss_cnpj',
+  nome: 'Certidão de Pessoa Jurídica (CNPJ)',
+  orgao: 'Receita Federal',
+  captcha: 'Desafio assistido se aparecer',
+  url: 'https://example.com',
+  execution_mode: 'VISÍVEL' as const,
+  document_types: ['CNPJ'] as ('CPF' | 'CNPJ')[],
+  integration_configured: true,
+  manual_only: false,
+  manual_mode: null,
+};
 
 function jsonResponse(value: unknown): Response {
   return new Response(JSON.stringify(value), {
@@ -76,5 +89,44 @@ describe('Company directory', () => {
 
     expect(writeText).toHaveBeenCalledWith('27.108.141/0001-89');
     expect((await screen.findByRole('status')).textContent).toContain('CNPJ copiado para a área de transferência.');
+  });
+
+  it('resolves the directory name for a formatted or raw document', () => {
+    expect(findDirectoryName('08.037.769/0001-96')).toBe('LOC - SERV ESTACIONAMENTOS COLATINA LTDA');
+    expect(findDirectoryName('08037769000196')).toBe('LOC - SERV ESTACIONAMENTOS COLATINA LTDA');
+    expect(findDirectoryName('00.000.000/0001-00')).toBeUndefined();
+    expect(findDirectoryName('   ')).toBeUndefined();
+  });
+
+  it('sends the company name when a consultation starts from the directory', async () => {
+    const postedBodies: { nome?: string }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/workspaces/me')) return jsonResponse({ nome: 'Teste' });
+      if (url.endsWith('/api/v1/sites/catalogo')) return jsonResponse({ sites: [siteFixture] });
+      if (url.endsWith('/api/v1/consultas') && init?.method === 'POST') {
+        postedBodies.push(JSON.parse(String(init.body)) as { nome?: string });
+        return jsonResponse({ consulta_id: 'consulta-1', status: 'em_andamento', pasta_destino: '/tmp/consulta' });
+      }
+      if (url.endsWith('/api/v1/consultas')) return jsonResponse({ consultas: [] });
+      return jsonResponse({});
+    }));
+    vi.stubGlobal('WebSocket', class FakeWebSocket {
+      onmessage: unknown = null;
+
+      close() {}
+    });
+
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByRole('button', { name: /Empresas e pessoas/ }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Buscar por nome ou documento' }), {
+      target: { value: 'ARACRUZ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Usar na consulta' }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Selecionar Certidão de Pessoa Jurídica (CNPJ)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Consultar selecionadas' }));
+
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+    expect(postedBodies[0]?.nome).toBe('SERVIÇO AUTÔNOMO DE ÁGUA E ESGOTO - (SAAE) - ARACRUZ');
   });
 });

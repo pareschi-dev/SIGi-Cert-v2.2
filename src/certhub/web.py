@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import unicodedata
 import uuid
 import zipfile
 from io import BytesIO
@@ -18,6 +19,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -36,7 +38,7 @@ from certhub.config import (
     load_certidoes_config,
     resolve_project_path,
 )
-from certhub.site_automation import SITE_FLOWS, _safe_error_detail, run_site
+from certhub.site_automation import SITE_FLOWS, _safe_error_detail, output_pdf_name, resolve_site_pdf, run_site
 
 MANUAL_CAPTCHA_SITE_CODES = frozenset(("cndt", "ceis_cgu", "cartao_cnpj"))
 MANUAL_ONLY_SITE_CODES = MANUAL_CAPTCHA_SITE_CODES | {"sicaf"}
@@ -163,6 +165,7 @@ def _connect() -> sqlite3.Connection:
             documento_tipo TEXT NOT NULL,
             documento_hash TEXT NOT NULL,
             documento_mascarado TEXT NOT NULL,
+            nome TEXT,
             status TEXT NOT NULL,
             iniciado_em TEXT NOT NULL
         );
@@ -210,6 +213,8 @@ def _connect() -> sqlite3.Connection:
             connection.execute(
                 "ALTER TABLE consultas ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'legacy'"
             )
+        if "nome" not in consultation_columns:
+            connection.execute("ALTER TABLE consultas ADD COLUMN nome TEXT")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_consultas_workspace_started "
             "ON consultas(workspace_id, iniciado_em DESC)"
@@ -227,12 +232,51 @@ def _mask_document(document_type: str, digits: str) -> str:
     return f"**.***.***/****-{digits[-2:]}"
 
 
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+
+
+def _file_label(value: str | None) -> str:
+    """Build a readable, filesystem-safe label from a company or person name."""
+    if not value:
+        return ""
+    label = _INVALID_FILENAME_CHARS.sub(" ", value)
+    label = re.sub(r"\s+", " ", label).strip(" .")
+    return label[:80].rstrip(" .")
+
+
+def _ascii_filename(filename: str) -> str:
+    decomposed = unicodedata.normalize("NFD", filename)
+    ascii_text = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return ascii_text.encode("ascii", "ignore").decode("ascii") or "certidoes.zip"
+
+
+def _attachment_disposition(filename: str) -> str:
+    if filename.isascii():
+        return f'attachment; filename="{filename}"'
+    fallback = _ascii_filename(filename)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
 class ConsultationRequest(BaseModel):
     documento: str = Field(min_length=1, max_length=32)
     tipo: Literal["CPF", "CNPJ"]
     sites: list[str] = Field(min_length=1, max_length=10)
     data_nascimento: str | None = Field(default=None, max_length=10)
     consulta_id: str | None = Field(default=None, max_length=64)
+    nome: str | None = Field(default=None, max_length=120)
+
+    @field_validator("nome", mode="before")
+    @classmethod
+    def normalize_nome(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return None
+            if not re.fullmatch(r"[\w\s.,\-+()&']+", value):
+                raise ValueError("O nome contém caracteres não permitidos.")
+        return value
 
     @field_validator("documento", mode="before")
     @classmethod
@@ -314,6 +358,20 @@ class ManualPortalRequest(BaseModel):
     tipo: Literal["CPF", "CNPJ"]
     site: str
     consulta_id: str | None = Field(default=None, max_length=64)
+    nome: str | None = Field(default=None, max_length=120)
+
+    @field_validator("nome", mode="before")
+    @classmethod
+    def normalize_nome(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return None
+            if not re.fullmatch(r"[\w\s.,\-+()&']+", value):
+                raise ValueError("O nome contém caracteres não permitidos.")
+        return value
 
     @field_validator("documento", mode="before")
     @classmethod
@@ -588,8 +646,12 @@ def _serialize_consultation(
             and item["site_codigo"] in MANUAL_PDF_FILE_IDS
             and consultation_directory is not None
         ):
-            manual_pdf = consultation_directory / f"{MANUAL_PDF_FILE_IDS[item['site_codigo']]}.pdf"
+            manual_pdf = resolve_site_pdf(
+                consultation_directory, item["site_codigo"], row["documento_tipo"]
+            )
             try:
+                if manual_pdf is None:
+                    raise FileNotFoundError("O PDF manual ainda não foi salvo na pasta da sessão.")
                 reader = PdfReader(str(manual_pdf), strict=True)
                 if not reader.is_encrypted and len(reader.pages) > 0:
                     manual_pdf_bytes = manual_pdf.read_bytes()
@@ -622,8 +684,10 @@ def _serialize_consultation(
                     "inelegibilidade_cnj": "inelegibilidade_cnj",
                 }.get(item["site_codigo"], item["site_codigo"])
                 flow = SITE_FLOWS.get(flow_code, {})
-                pdf_path = consultation_directory / f"{flow.get('file_id', flow_code)}.pdf"
-                if pdf_path.is_file():
+                pdf_path = resolve_site_pdf(
+                    consultation_directory, item["site_codigo"], row["documento_tipo"]
+                )
+                if pdf_path is not None:
                     result["pdf_path"] = str(pdf_path.resolve())
         serialized_sites.append({
             "codigo": item["site_codigo"],
@@ -645,6 +709,7 @@ def _serialize_consultation(
         "id": row["id"],
         "documento_tipo": row["documento_tipo"],
         "documento_mascarado": row["documento_mascarado"],
+        "nome": row["nome"],
         "status": current_status,
         "iniciado_em": row["iniciado_em"],
         "pasta_disponivel": consultation_directory is not None,
@@ -711,6 +776,11 @@ def create_consultation(
                         "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, 'pendente')",
                         (str(uuid.uuid4()), consultation_id, site_code),
                     )
+            if request.nome:
+                connection.execute(
+                    "UPDATE consultas SET nome = ? WHERE id = ? AND workspace_id = ?",
+                    (request.nome, consultation_id, workspace_id),
+                )
             connection.execute(
                 "UPDATE consultas SET status = 'em_andamento' WHERE id = ?",
                 (consultation_id,),
@@ -752,8 +822,8 @@ def create_consultation(
             ).fetchone()
             previous = last_audit["registro_hash"] if last_audit else None
             connection.execute(
-                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (consultation_id, workspace_id, request.tipo, document_hash, masked, "em_andamento", started_at),
+                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, nome, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (consultation_id, workspace_id, request.tipo, document_hash, masked, request.nome, "em_andamento", started_at),
             )
             connection.executemany(
                 "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
@@ -840,6 +910,11 @@ def create_manual_portal_session(
                     "WHERE consulta_id = ? AND site_codigo = ?",
                     (consultation_id, request.site),
                 )
+            if request.nome:
+                connection.execute(
+                    "UPDATE consultas SET nome = ? WHERE id = ? AND workspace_id = ?",
+                    (request.nome, consultation_id, workspace_id),
+                )
             connection.execute(
                 "UPDATE consultas SET status = 'aguardando_manual' WHERE id = ?",
                 (consultation_id,),
@@ -883,8 +958,8 @@ def create_manual_portal_session(
             ).fetchone()
             previous = last_audit["registro_hash"] if last_audit else None
             connection.execute(
-                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (consultation_id, workspace_id, request.tipo, document_hash, masked, "aguardando_manual", started_at),
+                "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, nome, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (consultation_id, workspace_id, request.tipo, document_hash, masked, request.nome, "aguardando_manual", started_at),
             )
             connection.execute(
                 "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
@@ -917,7 +992,7 @@ def create_manual_portal_session(
         "consulta": consultation,
         "pasta_destino": str(consultation_directory.resolve()),
         "url": portal["url"],
-        "nome_pdf": f"{MANUAL_PDF_FILE_IDS[request.site]}.pdf",
+        "nome_pdf": output_pdf_name(request.site, request.tipo),
     }
 
 
@@ -949,8 +1024,7 @@ def continue_simples_nacional_manually(
         )
         _record_event(connection, consultation_id, "site_status", {
             "site_codigo": "simples_nacional",
-            "status": "aguardando_manual",
-            "detalhe": "Abra o portal oficial e salve simples_nacional.pdf na pasta desta sessão.",
+            "status": "aguardando_manual",                "detalhe": f"Abra o portal oficial e salve {output_pdf_name('simples_nacional', consultation['documento_tipo'])} na pasta desta sessão.",
         })
         row = connection.execute(
             "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
@@ -967,7 +1041,7 @@ def continue_simples_nacional_manually(
         "status": "aguardando_manual",
         "pasta_destino": str(directory.resolve()),
         "url": portal["url"],
-        "nome_pdf": f"{MANUAL_PDF_FILE_IDS['simples_nacional']}.pdf",
+        "nome_pdf": output_pdf_name("simples_nacional", consultation["documento_tipo"]),
     }
 
 
@@ -1027,7 +1101,7 @@ def download_site_pdf(
 ):
     with closing(_connect()) as connection:
         consultation = connection.execute(
-            "SELECT consulta_sites.status, consulta_sites.resultado, consultas.documento_hash, consultas.iniciado_em "
+            "SELECT consulta_sites.status, consulta_sites.resultado, consultas.documento_tipo, consultas.documento_hash, consultas.iniciado_em "
             "FROM consulta_sites JOIN consultas ON consultas.id = consulta_sites.consulta_id "
             "WHERE consulta_sites.consulta_id = ? AND consulta_sites.site_codigo = ? "
             "AND consultas.workspace_id = ?",
@@ -1042,7 +1116,10 @@ def download_site_pdf(
     )
     if flow is None or consultation_directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
-    file_path = (consultation_directory / f"{flow.get('file_id', flow_code)}.pdf").resolve()
+    file_path = (
+        resolve_site_pdf(consultation_directory, flow_code, consultation["documento_tipo"])
+        or (consultation_directory / output_pdf_name(flow_code, consultation["documento_tipo"]))
+    ).resolve()
     if file_path.parent != consultation_directory.resolve() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Arquivo da certidão não encontrado.")
     return FileResponse(file_path, media_type="application/pdf", filename=file_path.name)
@@ -1083,7 +1160,7 @@ async def upload_manual_pdf(
 
     with closing(_connect()) as connection:
         consultation = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
             (consultation_id, workspace_id),
         ).fetchone()
         site = connection.execute(
@@ -1099,13 +1176,17 @@ async def upload_manual_pdf(
     )
     if directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
-    destination = directory / f"{expected_file_id}.pdf"
+    destination = directory / output_pdf_name(site_code, consultation["documento_tipo"])
     temporary = directory / f".{expected_file_id}.{uuid.uuid4().hex}.tmp"
     try:
         temporary.write_bytes(contents)
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+    legacy_pdf = directory / f"{expected_file_id}.pdf"
+    if legacy_pdf != destination and legacy_pdf.is_file():
+        # Substitui o nome legado pelo numerado para não deixar dois PDFs do mesmo portal.
+        legacy_pdf.unlink(missing_ok=True)
     result = {
         "arquivo": destination.name,
         "pdf_sha256": hashlib.sha256(contents).hexdigest(),
@@ -1213,7 +1294,7 @@ def download_consultation_zip(
 ):
     with closing(_connect()) as connection:
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            "SELECT documento_hash, iniciado_em, nome FROM consultas WHERE id = ? AND workspace_id = ?",
             (consultation_id, workspace_id),
         ).fetchone()
     if row is None:
@@ -1223,6 +1304,7 @@ def download_consultation_zip(
     )
     if directory is None:
         raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    label = _file_label(row["nome"])
     archive = BytesIO()
     included = 0
     with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zipped:
@@ -1241,16 +1323,18 @@ def download_consultation_zip(
                     status_code=422,
                     detail=f"O arquivo {path.name} não passou na validação PDF.",
                 ) from error
-            zipped.writestr(path.name, contents)
+            entry_name = f"{label} - {path.name}" if label else path.name
+            zipped.writestr(entry_name, contents)
             included += 1
     if not included:
         raise HTTPException(status_code=404, detail="Ainda não há PDFs válidos para baixar.")
     archive.seek(0)
-    filename = f"certidoes_{datetime.now(UTC):%Y%m%d_%H%M%S}.zip"
+    stamp = f"{datetime.now(UTC):%Y%m%d_%H%M%S}"
+    filename = f"certidoes_{label}_{stamp}.zip" if label else f"certidoes_{stamp}.zip"
     return StreamingResponse(
         archive,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _attachment_disposition(filename)},
     )
 
 
@@ -1269,7 +1353,7 @@ def delete_consultation_pdf(
         raise HTTPException(status_code=404, detail="Arquivo PDF não encontrado.")
     with closing(_connect()) as connection:
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas "
+            "SELECT documento_tipo, documento_hash, iniciado_em FROM consultas "
             "WHERE id = ? AND workspace_id = ?",
             (consultation_id, workspace_id),
         ).fetchone()
@@ -1287,7 +1371,8 @@ def delete_consultation_pdf(
     site_code = next(
         (
             code for code, flow in SITE_FLOWS.items()
-            if f"{flow.get('file_id', code)}.pdf".casefold() == filename.casefold()
+            if output_pdf_name(code, row["documento_tipo"]).casefold() == filename.casefold()
+            or f"{flow.get('file_id', code)}.pdf".casefold() == filename.casefold()
         ),
         None,
     )
@@ -1339,7 +1424,7 @@ def merge_consultation_pdfs(
 ):
     with closing(_connect()) as connection:
         row = connection.execute(
-            "SELECT documento_hash, iniciado_em FROM consultas WHERE id = ? AND workspace_id = ?",
+            "SELECT documento_hash, iniciado_em, nome FROM consultas WHERE id = ? AND workspace_id = ?",
             (consultation_id, workspace_id),
         ).fetchone()
     if row is None:
@@ -1395,7 +1480,9 @@ def merge_consultation_pdfs(
     finally:
         writer.close()
 
-    return FileResponse(merged_path, media_type="application/pdf", filename=merged_path.name)
+    label = _file_label(row["nome"])
+    download_name = f"certidoes_unificadas_{label}.pdf" if label else merged_path.name
+    return FileResponse(merged_path, media_type="application/pdf", filename=download_name)
 
 
 def _open_directory(path: Path) -> None:

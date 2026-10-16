@@ -10,7 +10,7 @@ principios:
 downloads:
   diretorio_base: "CERTHUB_DOWNLOADS_DIR (vazio = pasta Downloads do sistema)"
   pasta_consulta: "{documento_digitos}_{YYYY-MM-DD}_{HH-MM-SS}"
-  arquivo: "{site_id}.pdf"
+  arquivo: "{n}_{site_id}.pdf nas consultas de CNPJ (n = ordem oficial 1 a 9 da tabela do operador); {site_id}.pdf nas consultas de CPF"
 
 portais:
   - id: compras_gov
@@ -45,7 +45,7 @@ portais:
     nome: "Certidão de Pessoa Física (CPF)"
     orgao: "Receita Federal"
     tipo: automacao
-    modo: INTERNO
+    modo: VISÍVEL
     implementado: true
     url_inicial: "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cpf#"
     seletores:
@@ -84,12 +84,12 @@ portais:
     nome: "Improbidade Administrativa e Inelegibilidade"
     orgao: "Conselho Nacional de Justiça"
     tipo: automacao
-    modo: INTERNO
+    modo: VISÍVEL
     implementado: true
     url_inicial: "https://www.cnj.jus.br/improbidade_adm/consultar_requerido.php?validar=form"
     seletores:
       campo_documento: "input[name='cpf_cnpj'], input[id='cpf_cnpj'], #num_cpf_cnpj"
-      botao_pesquisar: "input[value='Pesquisar'], #btnPesquisarRequerido"
+      botao_pesquisar: "input[value='Pesquisar'], input[type='submit'][value*='Pesquisar' i], button:has-text('Pesquisar')"
       botao_certidao_negativa: "input[value='Gerar Certidão Negativa'], #btnCertidaoNegativa"
 
   - id: cgu_certidoes
@@ -124,7 +124,7 @@ portais:
     nome: "Certidão de Licitantes Inidôneos"
     orgao: "Tribunal de Contas da União"
     tipo: automacao
-    modo: INTERNO
+    modo: VISÍVEL
     implementado: true
     url_inicial: "https://certidoes.apps.tcu.gov.br/emitir-certidao-inidoneos"
     seletores:
@@ -156,6 +156,6 @@ fluxo_global:
     - "Executar somente fluxos marcados implementado=true; os demais falham como indisponíveis, sem abrir portal como substituto."
     - "Transmitir status por portal via WebSocket; aguardar CAPTCHA humano quando aplicável."
   saida:
-    - "Todos os PDFs lado a lado como {site_id}.pdf na pasta única de Downloads."
+    - "Todos os PDFs lado a lado na pasta única de Downloads; em consultas de CNPJ cada arquivo leva o número da ordem oficial na frente ({n}_{site_id}.pdf), a certidão de CPF fica sem número."
     - "Validar a assinatura %PDF- e calcular SHA-256 antes de registrar sucesso."
     - "Persistir somente documento mascarado/hash e metadados sem CPF/CNPJ em claro."
