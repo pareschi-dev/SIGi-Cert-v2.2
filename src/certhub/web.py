@@ -15,7 +15,7 @@ import uuid
 import zipfile
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -41,21 +41,24 @@ from certhub.config import (
 from certhub.site_automation import SITE_FLOWS, _safe_error_detail, output_pdf_name, resolve_site_pdf, run_site
 
 MANUAL_CAPTCHA_SITE_CODES = frozenset(("cndt", "ceis_cgu", "cartao_cnpj"))
-MANUAL_ONLY_SITE_CODES = MANUAL_CAPTCHA_SITE_CODES | {"sicaf"}
+MANUAL_TOKEN_SITE_CODES = frozenset(("sicaf", "cadin"))
+MANUAL_ONLY_SITE_CODES = MANUAL_CAPTCHA_SITE_CODES | MANUAL_TOKEN_SITE_CODES
 MANUAL_FALLBACK_SITE_CODES = frozenset(("simples_nacional",))
 MANUAL_PDF_FILE_IDS = {
     "cndt": "cndt",
     "ceis_cgu": "cgu_certidoes",
     "cartao_cnpj": "receita_cnpj_comprovante",
     "sicaf": "compras_gov",
+    "cadin": "cadin",
     "simples_nacional": "simples_nacional",
 }
 
 SITE_CATALOG = [
     {"codigo": "sicaf", "nome": "SICAF — Compras.gov.br", "orgao": "Compras.gov.br", "captcha": "Certificado digital/token", "url": "https://www3.comprasnet.gov.br/sicaf-web/index.jsf"},
+    {"codigo": "cadin", "nome": "Cadin — Cadastro Informativo de Créditos não Quitados do Setor Público Federal", "orgao": "Procuradoria-Geral da Fazenda Nacional", "captcha": "Certificado digital", "url": "https://cadin.pgfn.gov.br/#/home"},
     {"codigo": "receita_inss_cnpj", "nome": "Certidão de Pessoa Jurídica (CNPJ)", "orgao": "Receita Federal", "captcha": "Desafio assistido se aparecer", "url": "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cnpj#"},
     {"codigo": "receita_inss_cpf", "nome": "Certidão de Pessoa Física (CPF)", "orgao": "Receita Federal", "captcha": "Desafio assistido se aparecer", "url": "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cpf#"},
-    {"codigo": "fgts", "nome": "Certificado de Regularidade do FGTS (CRF)", "orgao": "Caixa Econômica Federal", "captcha": "Sem CAPTCHA esperado", "url": "https://consulta-crf.caixa.gov.br/consultacrf/pages/consultaEmpregador.jsf"},
+    {"codigo": "fgts", "nome": "Certificado de Regularidade do FGTS (CRF)", "orgao": "Caixa Econômica Federal", "captcha": "Sem CAPTCHA esperado", "url": "https://consulta-crf.caixa.gov.br/consulta-crf"},
     {"codigo": "cndt", "nome": "Certidão Negativa de Débitos Trabalhistas (CNDT)", "orgao": "Tribunal Superior do Trabalho", "captcha": "CAPTCHA assistido, se solicitado", "url": "https://cndt-certidao.tst.jus.br/"},
     {"codigo": "inelegibilidade_cnj", "nome": "Cadastro Nacional de Condenações Cíveis por Ato de Improbidade Administrativa e Inelegibilidade", "orgao": "Conselho Nacional de Justiça", "captcha": "Desafio assistido, se solicitado", "url": "https://www.cnj.jus.br/improbidade_adm/consultar_requerido.php?validar=form"},
     {"codigo": "ceis_cgu", "nome": "Sistema de Certidões da Controladoria-Geral da União", "orgao": "Controladoria-Geral da União", "captcha": "reCAPTCHA assistido, se solicitado", "url": "https://certidoes.cgu.gov.br/"},
@@ -70,6 +73,7 @@ for site in SITE_CATALOG:
 _CONFIGURED_PORTALS = load_certidoes_config().get("portais", [])
 _CONFIG_ID_TO_SITE_CODE = {
     "compras_gov": "sicaf",
+    "cadin": "cadin",
     "receita_cnpj": "receita_inss_cnpj",
     "receita_cpf": "receita_inss_cpf",
     "fgts_crf": "fgts",
@@ -108,9 +112,10 @@ IMPLEMENTED_SITE_CODES = {
 }
 SITE_DOCUMENT_TYPES = {
     "sicaf": {"CNPJ"},
+    "cadin": {"CPF", "CNPJ"},
     "receita_inss_cnpj": {"CNPJ"},
     "receita_inss_cpf": {"CPF"},
-    "fgts": {"CNPJ"},
+    "fgts": {"CPF", "CNPJ"},
     "cndt": {"CPF", "CNPJ"},
     "inelegibilidade_cnj": {"CPF", "CNPJ"},
     "ceis_cgu": {"CPF", "CNPJ"},
@@ -120,8 +125,17 @@ SITE_DOCUMENT_TYPES = {
 }
 PROJECT_DIR = BASE_DIR
 FRONTEND_DIST = PROJECT_DIR / "frontend" / "dist"
-# Keep three workers so the CNPJ CAPTCHA portals can prepare their visible tabs
-# together; other visible flows are serialized by run_site's browser condition.
+
+
+def _pdf_filename_sort_key(path: Path) -> tuple[int, int, str]:
+    match = re.match(r"^(\d+)_", path.name)
+    if match:
+        return (0, int(match.group(1)), path.name.casefold())
+    return (1, 0, path.name.casefold())
+
+
+# Keep three workers so manual CAPTCHA portals can prepare their visible tabs;
+# visible automation macros share one Chrome operation at a time.
 MAX_CONCURRENT_SITE_TASKS = 3
 PRIORITY_CNPJ_CAPTCHA_SITES = ("cndt", "ceis_cgu", "cartao_cnpj")
 SITE_EXECUTOR = ThreadPoolExecutor(
@@ -133,6 +147,8 @@ PENDING_CAPTCHAS: dict[str, dict] = {}
 OUTPUT_ROOT = downloads_directory()
 INITIALIZED_DATABASES: set[str] = set()
 DATABASE_INIT_LOCK = threading.Lock()
+RECOVERED_DATABASES: set[str] = set()
+DATABASE_RECOVERY_LOCK = threading.Lock()
 
 
 def _database_path() -> Path:
@@ -404,7 +420,13 @@ class ManualPortalRequest(BaseModel):
         return re.sub(r"\D", "", self.documento)
 
 
-app = FastAPI(title="SIG-ES | Certidões", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _recover_interrupted_site_tasks()
+    yield
+
+
+app = FastAPI(title="SIG-ES | Certidões", version="0.1.0", lifespan=lifespan)
 
 
 def _workspace_output_root(workspace_id: str) -> Path:
@@ -472,6 +494,22 @@ def home():
     return FileResponse(index_file)
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    icon_file = FRONTEND_DIST / "favicon.ico"
+    if not icon_file.is_file():
+        raise HTTPException(status_code=404, detail="Ícone do sistema não encontrado.")
+    return FileResponse(icon_file, media_type="image/vnd.microsoft.icon")
+
+
+@app.get("/sigi-certidoes.svg", include_in_schema=False)
+def sigi_logo():
+    logo_file = FRONTEND_DIST / "sigi-certidoes.svg"
+    if not logo_file.is_file():
+        raise HTTPException(status_code=404, detail="Logomarca do sistema não encontrada.")
+    return FileResponse(logo_file, media_type="image/svg+xml")
+
+
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
 
@@ -485,7 +523,7 @@ def site_catalog():
                 "execution_mode": "MANUAL" if site["codigo"] in MANUAL_CAPTCHA_SITE_CODES else SITE_EXECUTION_MODES[site["codigo"]],
                 "integration_configured": site["codigo"] in IMPLEMENTED_SITE_CODES,
                 "manual_only": site["codigo"] in MANUAL_ONLY_SITE_CODES,
-                "manual_mode": "captcha" if site["codigo"] in MANUAL_CAPTCHA_SITE_CODES else "token" if site["codigo"] == "sicaf" else None,
+                "manual_mode": "captcha" if site["codigo"] in MANUAL_CAPTCHA_SITE_CODES else "token" if site["codigo"] in MANUAL_TOKEN_SITE_CODES else None,
                 "document_types": sorted(SITE_DOCUMENT_TYPES[site["codigo"]]),
             }
             for site in SITE_CATALOG
@@ -498,6 +536,65 @@ def _record_event(connection: sqlite3.Connection, consultation_id: str, event: s
         "INSERT INTO consulta_eventos (consulta_id, evento, payload, criado_em) VALUES (?, ?, ?, ?)",
         (consultation_id, event, json.dumps(payload, ensure_ascii=False), datetime.now(UTC).isoformat(timespec="seconds")),
     )
+
+
+def _overall_consultation_status(statuses: list[str]) -> str:
+    terminal_statuses = {"sucesso", "erro", "cancelada"}
+    if statuses and all(status in terminal_statuses for status in statuses):
+        return "concluida" if "sucesso" in statuses else "erro"
+    if "aguardando_captcha" in statuses:
+        return "aguardando_captcha"
+    if any(status in {"pendente", "rodando"} for status in statuses):
+        return "em_andamento"
+    if "aguardando_manual" in statuses:
+        return "aguardando_manual"
+    return "em_andamento"
+
+
+def _recover_interrupted_site_tasks() -> None:
+    database_key = str(_database_path().resolve())
+    with DATABASE_RECOVERY_LOCK:
+        if database_key in RECOVERED_DATABASES:
+            return
+        with closing(_connect()) as connection, connection:
+            interrupted = connection.execute(
+                "SELECT consulta_id, site_codigo FROM consulta_sites "
+                "WHERE status IN ('pendente', 'rodando', 'aguardando_captcha')"
+            ).fetchall()
+            consultation_ids = set()
+            for item in interrupted:
+                consultation_id = item["consulta_id"]
+                site_code = item["site_codigo"]
+                result = {
+                    "erro": (
+                        "A execução foi interrompida porque o serviço reiniciou. "
+                        "Inicie novamente este portal."
+                    )
+                }
+                connection.execute(
+                    "UPDATE consulta_sites SET status = 'erro', resultado = ? "
+                    "WHERE consulta_id = ? AND site_codigo = ?",
+                    (json.dumps(result, ensure_ascii=False), consultation_id, site_code),
+                )
+                _record_event(connection, consultation_id, "site_erro", {
+                    "site_codigo": site_code,
+                    "status": "erro",
+                    "resultado": result,
+                })
+                consultation_ids.add(consultation_id)
+
+            for consultation_id in consultation_ids:
+                statuses = [
+                    item["status"] for item in connection.execute(
+                        "SELECT status FROM consulta_sites WHERE consulta_id = ?",
+                        (consultation_id,),
+                    ).fetchall()
+                ]
+                connection.execute(
+                    "UPDATE consultas SET status = ? WHERE id = ?",
+                    (_overall_consultation_status(statuses), consultation_id),
+                )
+        RECOVERED_DATABASES.add(database_key)
 
 
 def _set_site_status(consultation_id: str, site_code: str, status: str, result: dict | None) -> None:
@@ -519,12 +616,7 @@ def _set_site_status(consultation_id: str, site_code: str, status: str, result: 
             "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
         ).fetchall()
         statuses = [row["status"] for row in rows]
-        if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses):
-            overall = "concluida" if "sucesso" in statuses else "erro"
-        elif "aguardando_captcha" in statuses:
-            overall = "aguardando_captcha"
-        else:
-            overall = "em_andamento"
+        overall = _overall_consultation_status(statuses)
         connection.execute("UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id))
         _record_event(connection, consultation_id, event_name, {"site_codigo": site_code, "status": status, "resultado": stored_result})
 
@@ -620,7 +712,7 @@ def _serialize_consultation(
     )
     pdf_files = []
     if consultation_directory is not None:
-        for pdf_path in sorted(consultation_directory.glob("*.pdf"), key=lambda item: item.name.casefold()):
+        for pdf_path in sorted(consultation_directory.glob("*.pdf"), key=_pdf_filename_sort_key):
             try:
                 if not pdf_path.is_file():
                     continue
@@ -698,7 +790,7 @@ def _serialize_consultation(
         statuses = [item["status"] for item in connection.execute(
             "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
         ).fetchall()]
-        overall = "concluida" if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses) else "em_andamento"
+        overall = _overall_consultation_status(statuses)
         connection.execute("UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id))
         _record_event(connection, consultation_id, "consulta_atualizada", {"status": overall})
         connection.commit()
@@ -873,6 +965,8 @@ def create_manual_portal_session(
     request: ManualPortalRequest, workspace_id: str = Depends(require_workspace)
 ):
     digits = request.normalized_document()
+    initial_site_status = "aguardando_manual"
+    initial_consultation_status = "aguardando_manual"
     masked = _mask_document(request.tipo, digits)
     document_hash = hashlib.sha256(digits.encode("ascii")).hexdigest()
     consultation_id = request.consulta_id
@@ -897,18 +991,20 @@ def create_manual_portal_session(
                 "SELECT status FROM consulta_sites WHERE consulta_id = ? AND site_codigo = ?",
                 (consultation_id, request.site),
             ).fetchone()
-            if existing_site is not None and existing_site["status"] == "sucesso":
-                raise HTTPException(status_code=409, detail="Este portal já foi concluído nesta consulta.")
+            if existing_site is not None and existing_site["status"] in {
+                "sucesso", "pendente", "rodando", "aguardando_captcha",
+            }:
+                raise HTTPException(status_code=409, detail="Este portal já foi iniciado ou concluído nesta consulta.")
             if existing_site is None:
                 connection.execute(
-                    "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, 'aguardando_manual')",
-                    (str(uuid.uuid4()), consultation_id, request.site),
+                    "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
+                    (str(uuid.uuid4()), consultation_id, request.site, initial_site_status),
                 )
             else:
                 connection.execute(
-                    "UPDATE consulta_sites SET status = 'aguardando_manual', resultado = NULL "
+                    "UPDATE consulta_sites SET status = ?, resultado = NULL "
                     "WHERE consulta_id = ? AND site_codigo = ?",
-                    (consultation_id, request.site),
+                    (initial_site_status, consultation_id, request.site),
                 )
             if request.nome:
                 connection.execute(
@@ -916,13 +1012,17 @@ def create_manual_portal_session(
                     (request.nome, consultation_id, workspace_id),
                 )
             connection.execute(
-                "UPDATE consultas SET status = 'aguardando_manual' WHERE id = ?",
-                (consultation_id,),
+                "UPDATE consultas SET status = ? WHERE id = ?",
+                (initial_consultation_status, consultation_id),
             )
             _record_event(connection, consultation_id, "site_status", {
                 "site_codigo": request.site,
-                "status": "aguardando_manual",
-                "detalhe": "Portal manual adicionado à pasta ativa da consulta.",
+                "status": initial_site_status,
+                "detalhe": (
+                    "Aguardando emissão e envio do PDF no navegador do operador."
+                    if request.site == "cndt"
+                    else "Portal manual adicionado à pasta ativa da consulta."
+                ),
             })
             timestamp = datetime.now(UTC).isoformat(timespec="seconds")
             previous_audit = connection.execute(
@@ -959,11 +1059,11 @@ def create_manual_portal_session(
             previous = last_audit["registro_hash"] if last_audit else None
             connection.execute(
                 "INSERT INTO consultas (id, workspace_id, documento_tipo, documento_hash, documento_mascarado, nome, status, iniciado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (consultation_id, workspace_id, request.tipo, document_hash, masked, request.nome, "aguardando_manual", started_at),
+                (consultation_id, workspace_id, request.tipo, document_hash, masked, request.nome, initial_consultation_status, started_at),
             )
             connection.execute(
                 "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
-                (str(uuid.uuid4()), consultation_id, request.site, "aguardando_manual"),
+                (str(uuid.uuid4()), consultation_id, request.site, initial_site_status),
             )
             _record_event(connection, consultation_id, "consulta_iniciada", {
                 "sites": [request.site], "documento_mascarado": masked, "modo": "MANUAL",
@@ -991,7 +1091,11 @@ def create_manual_portal_session(
         "status": consultation["status"],
         "consulta": consultation,
         "pasta_destino": str(consultation_directory.resolve()),
-        "url": portal["url"],
+        "url": (
+            "https://cndt-certidao.tst.jus.br/gerarCertidao"
+            if request.site == "cndt"
+            else portal["url"]
+        ),
         "nome_pdf": output_pdf_name(request.site, request.tipo),
     }
 
@@ -1203,11 +1307,7 @@ async def upload_manual_pdf(
                 "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
             )
         ]
-        overall = (
-            "concluida"
-            if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses)
-            else "em_andamento"
-        )
+        overall = _overall_consultation_status(statuses)
         connection.execute(
             "UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id)
         )
@@ -1308,7 +1408,7 @@ def download_consultation_zip(
     archive = BytesIO()
     included = 0
     with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zipped:
-        for path in sorted(directory.glob("*.pdf"), key=lambda item: item.name.casefold()):
+        for path in sorted(directory.glob("*.pdf"), key=_pdf_filename_sort_key):
             if not path.is_file():
                 continue
             contents = path.read_bytes()
@@ -1400,12 +1500,7 @@ def delete_consultation_pdf(
                     "SELECT status FROM consulta_sites WHERE consulta_id = ?", (consultation_id,)
                 )
             ]
-            if statuses and all(state in {"sucesso", "erro", "cancelada"} for state in statuses):
-                overall = "concluida" if "sucesso" in statuses else "erro"
-            elif "aguardando_captcha" in statuses:
-                overall = "aguardando_captcha"
-            else:
-                overall = "em_andamento"
+            overall = _overall_consultation_status(statuses)
             connection.execute(
                 "UPDATE consultas SET status = ? WHERE id = ?", (overall, consultation_id)
             )
@@ -1414,6 +1509,45 @@ def delete_consultation_pdf(
             })
         _record_event(connection, consultation_id, "arquivo_excluido", {"arquivo": filename})
     return {"status": "excluido", "arquivo": filename}
+
+
+@app.get("/api/v1/consultas/{consultation_id}/arquivos/{filename}/visualizar")
+def preview_consultation_pdf(
+    consultation_id: str,
+    filename: str,
+    workspace_id: str = Depends(require_workspace),
+):
+    if (
+        Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).suffix.lower() != ".pdf"
+    ):
+        raise HTTPException(status_code=404, detail="Arquivo PDF não encontrado.")
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            "SELECT documento_hash, iniciado_em FROM consultas "
+            "WHERE id = ? AND workspace_id = ?",
+            (consultation_id, workspace_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Consulta não encontrada.")
+    directory = find_consultation_directory(
+        row["documento_hash"], row["iniciado_em"], _workspace_output_root(workspace_id)
+    )
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Pasta da consulta não encontrada.")
+    file_path = (directory / filename).resolve()
+    if file_path.parent != directory.resolve() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo PDF não encontrado.")
+    with file_path.open("rb") as pdf_file:
+        if pdf_file.read(5) != b"%PDF-":
+            raise HTTPException(status_code=422, detail="O arquivo não é um PDF válido.")
+    return FileResponse(
+        file_path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "inline"},
+    )
 
 
 @app.post("/api/v1/consultas/{consultation_id}/pdf/unir")

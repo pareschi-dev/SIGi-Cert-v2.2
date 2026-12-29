@@ -55,7 +55,7 @@ Os comandos principais:
 6. Gravar os PDFs lado a lado na pasta única `{documento}_{data}_{hora}` sob Downloads.
 7. Fluxos ainda incompletos e wrappers legados retornam falha; nunca criam certificados sintéticos.
 
-Os dez IDs do catálogo estão habilitados e roteados para fluxos Playwright individuais. Os fluxos de Receita CPF, CNDT, CGU, comprovante CNPJ, TCU, Simples Nacional e SICAF foram acrescentados; CAPTCHA e certificado/token aguardam ação humana no navegador do operador. A habilitação indica que existe um fluxo e tratamento de erro, não que cada seletor foi certificado contra mudanças dos portais em produção. Antes de uso operacional, valide os seletores e o PDF de cada órgão; a CGU pode exigir sessão autenticada e o SICAF exige certificado/token.
+Os onze serviços do catálogo estão habilitados para o tipo de uso correspondente. Os fluxos automatizados usam Playwright; CNDT, CGU e comprovante CNPJ são portais manuais abertos no navegador local do operador, e SICAF e Cadin exigem autenticação manual com certificado/token. CAPTCHA e certificado/token aguardam ação humana. A habilitação indica que existe um fluxo e tratamento de erro, não que cada seletor foi certificado contra mudanças dos portais em produção. Antes de uso operacional, valide os seletores e o PDF de cada órgão; a CGU pode exigir sessão autenticada.
 
 ## Extensão
 

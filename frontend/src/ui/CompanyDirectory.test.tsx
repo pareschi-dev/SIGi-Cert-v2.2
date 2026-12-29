@@ -2,7 +2,14 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Dashboard } from './Dashboard';
-import { companyDirectory, filterDirectoryEntries, findDirectoryName } from './companyDirectory';
+import {
+  companyDirectory,
+  filterDirectoryEntries,
+  findDirectoryName,
+  formatDirectoryDocument,
+  validateDirectoryCnpj,
+  validateDirectoryCpf,
+} from './companyDirectory';
 
 const siteFixture = {
   codigo: 'receita_inss_cnpj',
@@ -55,10 +62,19 @@ describe('Company directory', () => {
     ]);
   });
 
+  it('formats and validates CPF and CNPJ documents', () => {
+    expect(formatDirectoryDocument('06939571744', 'CPF')).toBe('069.395.717-44');
+    expect(formatDirectoryDocument('08037769000196', 'CNPJ')).toBe('08.037.769/0001-96');
+    expect(validateDirectoryCpf('069.395.717-44')).toBe(true);
+    expect(validateDirectoryCpf('111.111.111-11')).toBe(false);
+    expect(validateDirectoryCnpj('08.037.769/0001-96')).toBe(true);
+    expect(validateDirectoryCnpj('00.000.000/0000-00')).toBe(false);
+  });
+
   it('lets the operator find a record and fill the consultation form', async () => {
     render(<Dashboard />);
 
-    fireEvent.click(await screen.findByRole('button', { name: /Empresas e pessoas/ }));
+    fireEvent.click(await screen.findByRole('tab', { name: /Empresas e pessoas/ }));
     fireEvent.change(screen.getByRole('searchbox', { name: 'Buscar por nome ou documento' }), {
       target: { value: '069395' },
     });
@@ -73,6 +89,21 @@ describe('Company directory', () => {
     await waitFor(() => expect(screen.queryByRole('searchbox', { name: 'Buscar por nome ou documento' })).toBeNull());
   });
 
+  it('registers a CNPJ or CPF in the current workspace directory', async () => {
+    render(<Dashboard />);
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Empresas e pessoas/ }));
+    fireEvent.change(screen.getByLabelText('Nome'), { target: { value: 'EMPRESA TESTE LTDA' } });
+    fireEvent.change(screen.getByLabelText('Documento'), { target: { value: '11222333000181' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Cadastrar' }));
+
+    expect(await screen.findByText('EMPRESA TESTE LTDA')).toBeTruthy();
+    expect(screen.getByText('11.222.333/0001-81')).toBeTruthy();
+    expect(JSON.parse(window.localStorage.getItem('sigi-certidoes-directory:workspace-id') ?? '[]')).toMatchObject([
+      { name: 'EMPRESA TESTE LTDA', document: '11.222.333/0001-81', type: 'CNPJ' },
+    ]);
+  });
+
   it('copies the selected document without submitting a consultation', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
@@ -81,7 +112,7 @@ describe('Company directory', () => {
     });
     render(<Dashboard />);
 
-    fireEvent.click(await screen.findByRole('button', { name: /Empresas e pessoas/ }));
+    fireEvent.click(await screen.findByRole('tab', { name: /Empresas e pessoas/ }));
     fireEvent.change(screen.getByRole('searchbox', { name: 'Buscar por nome ou documento' }), {
       target: { value: 'ARACRUZ' },
     });
@@ -118,7 +149,7 @@ describe('Company directory', () => {
     });
 
     render(<Dashboard />);
-    fireEvent.click(await screen.findByRole('button', { name: /Empresas e pessoas/ }));
+    fireEvent.click(await screen.findByRole('tab', { name: /Empresas e pessoas/ }));
     fireEvent.change(screen.getByRole('searchbox', { name: 'Buscar por nome ou documento' }), {
       target: { value: 'ARACRUZ' },
     });

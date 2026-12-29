@@ -8,9 +8,10 @@ O SIG-Certidões é uma central para facilitar a consulta de certidões pública
 
 Em vez de o usuário precisar procurar cada órgão separadamente, o sistema apresenta uma lista organizada de certidões. O usuário informa um CPF ou CNPJ, escolhe o serviço desejado e clica em **Consultar**.
 
-O sistema reúne 10 serviços oficiais:
+O sistema reúne 11 serviços oficiais:
 
 - Compras.gov.br.
+- Cadin — Cadastro Informativo de Créditos não Quitados do Setor Público Federal.
 - Certidão de Pessoa Jurídica da Receita Federal.
 - Certidão de Pessoa Física da Receita Federal.
 - Certificado de Regularidade do FGTS.
@@ -82,9 +83,9 @@ Atualmente, para consultar certidões, muitas vezes é necessário acessar vári
 
 Na tela principal, o usuário escolhe se deseja consultar um CPF ou CNPJ, informa o documento e seleciona as certidões necessárias. Depois, basta clicar em consultar. O sistema organiza o encaminhamento para o portal correspondente.
 
-A central reúne dez serviços oficiais, incluindo Receita Federal, FGTS, CNJ, Tribunal de Contas da União, Tribunal Superior do Trabalho, Controladoria-Geral da União, Compras.gov.br e Simples Nacional.
+A central reúne onze serviços oficiais, incluindo Receita Federal, FGTS, CNJ, Tribunal de Contas da União, Tribunal Superior do Trabalho, Controladoria-Geral da União, Compras.gov.br, Cadin/PGFN e Simples Nacional.
 
-Nos serviços que já possuem integração, o sistema conduz o procedimento, acompanha as etapas necessárias e pode salvar o PDF da certidão. Hoje, os fluxos integrados incluem o CNJ, a Receita Federal para CNPJ e o FGTS.
+Nos seis serviços automáticos, o sistema conduz o procedimento, acompanha as etapas necessárias e pode salvar o PDF da certidão. Cinco serviços são manuais; SICAF e Cadin exigem certificado digital/token, e o operador envia o PDF pelo painel.
 
 Nos demais serviços, o botão consultar abre diretamente o portal oficial do órgão responsável. Assim, mesmo quando a consulta ainda precisa ser feita manualmente, o usuário não precisa procurar o endereço correto: ele parte do SIG-Certidões e chega ao serviço oficial com um único clique.
 
@@ -124,10 +125,10 @@ Foi criado um painel único que reúne os portais oficiais, recebe o CPF ou CNPJ
 ## 6. Principais funcionalidades
 
 - Consulta de CPF e CNPJ.
-- Catálogo com 10 serviços oficiais.
+- Catálogo com 11 serviços oficiais.
 - Seleção individual ou em grupo.
 - Botões **Consultar** e **Consultar selecionadas**.
-- Automação do CNJ, Receita Federal CNPJ e FGTS.
+- Automação da Receita Federal CNPJ e CPF, FGTS, CNJ, TCU e Simples Nacional.
 - Abertura dos demais portais oficiais.
 - Tratamento de CAPTCHA com participação do usuário.
 - Geração e organização de PDFs.

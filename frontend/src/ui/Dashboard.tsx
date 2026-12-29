@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
-import sigiLogo from '../../../logo/logo_sigi_06_monograma_abstrato.png';
-import { companyDirectory, filterDirectoryEntries, findDirectoryName, type DirectoryEntry } from './companyDirectory';
+import {
+  companyDirectory,
+  filterDirectoryEntries,
+  findDirectoryName,
+  formatDirectoryDocument,
+  validateDirectoryCnpj,
+  validateDirectoryCpf,
+  type DirectoryEntry,
+  type DirectoryDocumentType,
+} from './companyDirectory';
 
-type CertificateCategory = 'Automáticas' | 'Manuais (CAPTCHA)' | 'SICAF';
+const sigiLogo = '/sigi-certidoes.svg';
 
 type Site = {
   codigo: string;
@@ -15,60 +23,209 @@ type Site = {
   integration_configured: boolean;
   manual_only: boolean;
   manual_mode: 'captcha' | 'token' | null;
-  category: CertificateCategory;
 };
+
+type ConsultationSite = {
+  codigo: string;
+  status: string;
+  resultado: { erro?: string; detalhe?: string; arquivo?: string; pdf_sha256?: string; pdf_path?: string } | null;
+};
+
+type SiteProgressPresentation = {
+  label: string;
+  tone: 'pending' | 'active' | 'waiting' | 'success' | 'error' | 'neutral';
+  detail?: string;
+  indeterminate?: boolean;
+};
+
+function getSiteProgressPresentation(
+  site: Site,
+  siteConsultation: ConsultationSite,
+): SiteProgressPresentation | null {
+  switch (siteConsultation.status) {
+    case 'pendente':
+      return { label: 'Na fila', tone: 'pending' };
+    case 'rodando':
+    case 'em_andamento':
+      return {
+        label: 'Em andamento',
+        tone: 'active',
+        detail: siteConsultation.resultado?.detalhe,
+        indeterminate: true,
+      };
+    case 'aguardando_captcha':
+      return {
+        label: site.manual_mode === 'token' ? 'Aguardando autenticação com certificado digital' : 'Aguardando resolução do CAPTCHA',
+        tone: 'waiting',
+        detail: siteConsultation.resultado?.detalhe,
+      };
+    case 'aguardando_manual':
+      return {
+        label: 'Aguardando emissão e envio do PDF',
+        tone: 'waiting',
+        detail: siteConsultation.resultado?.detalhe,
+      };
+    case 'sucesso':
+      return {
+        label: 'Concluída',
+        tone: 'success',
+        detail: siteConsultation.resultado?.detalhe,
+      };
+    case 'erro':
+      return {
+        label: 'Erro',
+        tone: 'error',
+        detail: siteConsultation.resultado?.erro,
+      };
+    case 'cancelada':
+      return { label: 'Cancelada', tone: 'neutral' };
+    default:
+      return null;
+  }
+}
 
 export interface CertidaoProps {
   certidao: Site;
   selecionada: boolean;
   disabled: boolean;
+  andamento?: ConsultationSite;
+  mensagemCaptcha?: string;
   onChange: (codigo: string, selecionada: boolean) => void;
 }
 
-function ExecutionModeBadge({ mode }: { mode: Site['execution_mode'] }) {
-  const isVisible = mode === 'VISÍVEL';
-  const isInternal = mode === 'INTERNO';
-  const label = isVisible
-    ? 'Visível'
-    : isInternal
-      ? 'Interno'
-      : mode === 'VISÍVEL/CAPTCHA'
-        ? 'Manual · CAPTCHA'
-        : mode === 'TOKEN'
-          ? 'Manual · token'
-          : 'Manual';
-  const colorClasses = isVisible
-    ? 'bg-green-100 text-green-900'
-    : isInternal
-      ? 'bg-slate-200 text-slate-800'
-      : 'bg-amber-100 text-amber-900';
+function SiteProgress({
+  certidao,
+  andamento,
+  mensagemCaptcha,
+}: {
+  certidao: Site;
+  andamento?: ConsultationSite;
+  mensagemCaptcha?: string;
+}) {
+  if (!andamento) return null;
+  const progress = getSiteProgressPresentation(certidao, andamento);
+  if (!progress) return null;
+  const detail = andamento.status === 'aguardando_captcha'
+    ? mensagemCaptcha || progress.detail
+    : progress.detail;
 
   return (
-    <span className={`inline-flex w-fit items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${colorClasses}`}>
-      {label}
+    <div className={`certificate-progress tone-${progress.tone}`} aria-live="polite">
+      <span className="certificate-progress-label">{progress.label}</span>
+      {detail && <span className="certificate-progress-detail">{detail}</span>}
+      {progress.indeterminate && (
+        <div
+          className="certificate-progress-track"
+          role="progressbar"
+          aria-label={`Andamento de ${certidao.nome}`}
+          aria-valuetext={detail || progress.label}
+        >
+          <span />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ManualPdfUpload({
+  filename,
+  disabled,
+  prominent = false,
+  onSelect,
+}: {
+  filename: string;
+  disabled: boolean;
+  prominent?: boolean;
+  onSelect: (file: File) => void;
+}) {
+  return (
+    <label className={`text-button manual-upload${prominent ? ' manual-upload-prominent' : ''}${disabled ? ' is-uploading' : ''}`}>
+      {prominent ? (
+        <>
+          <span className="manual-upload-label">
+            {disabled ? 'Enviando PDF…' : 'Selecionar PDF para enviar'}
+          </span>
+          <span className="manual-upload-filename">{filename}</span>
+        </>
+      ) : disabled ? 'Enviando PDF…' : `Enviar ${filename}`}
+      <input
+        type="file"
+        accept="application/pdf,.pdf"
+        aria-label={`Enviar ${filename}`}
+        disabled={disabled}
+        onChange={event => {
+          const file = event.target.files?.[0];
+          if (file) onSelect(file);
+          event.target.value = '';
+        }}
+      />
+    </label>
+  );
+}
+
+function ExecutionModeBadge({ mode }: { mode: Site['execution_mode'] }) {
+  const isAutomated = mode === 'VISÍVEL' || mode === 'INTERNO';
+  return (
+    <span className={`execution-mode-badge${isAutomated ? ' is-automated' : ' is-manual'}`}>
+      {isAutomated ? 'Automática' : 'Manual'}
     </span>
   );
+}
+
+const pdfBaseNames: Record<string, string> = {
+  sicaf: 'compras_gov',
+  cadin: 'cadin',
+  receita_inss_cnpj: 'receita_cnpj',
+  receita_inss_cpf: 'receita_cpf',
+  fgts: 'fgts_crf',
+  cndt: 'cndt',
+  inelegibilidade_cnj: 'cnj_improbidade',
+  ceis_cgu: 'cgu_certidoes',
+  cartao_cnpj: 'receita_cnpj_comprovante',
+  tcu_inidoneos: 'tcu_licitantes',
+  simples_nacional: 'simples_nacional',
+};
+
+const cnpjCertificateCatalog = [
+  { file: '1_compras_gov.pdf', base: 'compras_gov', label: 'SICAF — Compras.gov.br' },
+  { file: '2_cadin.pdf', base: 'cadin', label: 'Cadin — Cadastro Informativo de Créditos não Quitados do Setor Público Federal' },
+  { file: '3_receita_cnpj.pdf', base: 'receita_cnpj', label: 'Certidão de Pessoa Jurídica (CNPJ)' },
+  { file: '4_fgts_crf.pdf', base: 'fgts_crf', label: 'Certificado de Regularidade do FGTS' },
+  { file: '5_cndt.pdf', base: 'cndt', label: 'Certidão Negativa de Débitos Trabalhistas' },
+  { file: '6_cnj_improbidade.pdf', base: 'cnj_improbidade', label: 'Certidão de Improbidade e Inelegibilidade (CNJ)' },
+  { file: '7_cgu_certidoes.pdf', base: 'cgu_certidoes', label: 'Certidão Correcional (CGU)' },
+  { file: '8_receita_cnpj_comprovante.pdf', base: 'receita_cnpj_comprovante', label: 'Comprovante de Inscrição e Situação Cadastral' },
+  { file: '9_tcu_licitantes.pdf', base: 'tcu_licitantes', label: 'Certidão de Licitantes Inidôneos (TCU)' },
+  { file: '10_simples_nacional.pdf', base: 'simples_nacional', label: 'Consulta Optantes pelo Simples Nacional' },
+];
+
+function pdfBaseName(filename: string): string {
+  return filename.replace(/^\d+_/, '').replace(/\.pdf$/i, '').toLocaleLowerCase();
+}
+
+function friendlyPdfName(filename: string): string {
+  const base = pdfBaseName(filename);
+  return cnpjCertificateCatalog.find(item => item.base === base)?.label
+    ?? (base === 'receita_cpf' ? 'Certidão de Pessoa Física (CPF)' : 'PDF enviado');
 }
 
 export function CertidaoItem({
   certidao,
   selecionada,
   disabled,
+  andamento,
+  mensagemCaptcha,
   onChange,
 }: CertidaoProps) {
   const unavailable = !certidao.integration_configured;
 
   return (
     <article
-      className={`portal-row certificate-option mb-4 gap-4 p-6 border-l-4 border-transparent transition-colors focus-within:ring-2 focus-within:ring-blue-500 ${
-        selecionada ? 'border-blue-500 bg-blue-50/50' : ''
-      } ${
-        disabled ? '' : 'hover:bg-slate-50'
-      }`}
+      className={`portal-row certificate-option${selecionada ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`}
     >
       <label className="certificate-option-label">
         <input
-          className="portal-select accent-blue-600"
+          className="portal-select"
           type="checkbox"
           checked={selecionada}
           disabled={disabled}
@@ -77,10 +234,12 @@ export function CertidaoItem({
         />
         <span className="portal-details">
           <strong>{certidao.nome}</strong>
-          <span className="site-org">{certidao.orgao}</span>
-          <ExecutionModeBadge mode={certidao.execution_mode} />
-          <span className="portal-meta">{certidao.captcha}</span>
-          {unavailable && <span className="portal-meta">Fluxo ainda em implementação.</span>}
+          <span className="portal-card-meta">
+            <span className="site-org">{certidao.orgao}</span>
+            <ExecutionModeBadge mode={certidao.execution_mode} />
+            {unavailable && <span className="portal-meta">Fluxo ainda em implementação.</span>}
+          </span>
+          <SiteProgress certidao={certidao} andamento={andamento} mensagemCaptcha={mensagemCaptcha} />
         </span>
       </label>
       <a
@@ -109,30 +268,24 @@ export function SelectionActionBar({
   onClear,
   onConsult,
 }: SelectionActionBarProps) {
-  if (selectedCount === 0) return null;
-
   return (
-    <div className="fixed bottom-0 left-0 w-full z-50 bg-white shadow-lg p-4 flex justify-between items-center border-t border-slate-200">
-      <span aria-live="polite">
-        {selectedCount} {selectedCount === 1 ? 'certidão selecionada' : 'certidões selecionadas'}
+    <div className="selection-action-bar">
+      <span className="selection-action-summary" aria-live="polite">
+        {selectedCount
+          ? `${selectedCount} ${selectedCount === 1 ? 'certidão selecionada' : 'certidões selecionadas'}`
+          : 'Nenhuma certidão selecionada'}
       </span>
-      <div className="flex items-center gap-3">
-        <button className="text-button" type="button" disabled={disabled} onClick={onClear}>
+      <div className="selection-action-buttons">
+        <button className="outline-button" type="button" disabled={disabled || selectedCount === 0} onClick={onClear}>
           Limpar seleção
         </button>
-        <button className="primary" type="button" disabled={disabled} onClick={onConsult}>
-          Consultar selecionadas
+        <button className="primary" type="button" aria-label="Consultar selecionadas" disabled={disabled || selectedCount === 0} onClick={onConsult}>
+          Consultar selecionadas <span className="action-count">{selectedCount}</span>
         </button>
       </div>
     </div>
   );
 }
-
-type ConsultationSite = {
-  codigo: string;
-  status: string;
-  resultado: { erro?: string; detalhe?: string; arquivo?: string; pdf_sha256?: string; pdf_path?: string } | null;
-};
 
 type Consultation = {
   id: string;
@@ -146,6 +299,51 @@ type Consultation = {
   arquivos_pdf: { nome: string; tamanho: number; valido: boolean; sha256: string; modificado_em: string }[];
   sites: ConsultationSite[];
 };
+
+type ManualUploadSession = Pick<
+  Consultation,
+  'id' | 'documento_tipo' | 'documento_mascarado' | 'iniciado_em' | 'sites'
+>;
+
+export function pendingManualUploadSession<T extends ManualUploadSession>(
+  consultation: T | null,
+  siteCode: string,
+  documentType: string,
+  maskedDocument: string | null,
+): T | null {
+  if (
+    !consultation
+    || !maskedDocument
+    || consultation.documento_tipo !== documentType
+    || consultation.documento_mascarado !== maskedDocument
+    || !consultation.sites.some(site =>
+      site.codigo === siteCode && ['aguardando_manual', 'erro'].includes(site.status),
+    )
+  ) return null;
+  return consultation;
+}
+
+export function maskDocumentForDisplay(documentType: string, document: string): string | null {
+  const digits = document.replace(/\D/g, '');
+  if (documentType === 'CNPJ' && digits.length === 14) {
+    return `**.***.***/****-${digits.slice(-2)}`;
+  }
+  if (documentType === 'CPF' && digits.length === 11) {
+    return `***.***.***-${digits.slice(-2)}`;
+  }
+  return null;
+}
+
+function getDocumentError(type: 'CPF' | 'CNPJ', value: string, showIncomplete = false): string {
+  const digits = value.replace(/\D/g, '');
+  if (!digits) return showIncomplete ? `Informe o ${type}.` : '';
+  const expectedLength = type === 'CPF' ? 11 : 14;
+  if (digits.length < expectedLength) {
+    return showIncomplete ? `${type} deve conter ${expectedLength} dígitos.` : '';
+  }
+  const valid = type === 'CPF' ? validateDirectoryCpf(digits) : validateDirectoryCnpj(digits);
+  return valid ? '' : `${type} inválido. Confira os dígitos verificadores.`;
+}
 
 type CaptchaPrompt = {
   captcha_id: string;
@@ -177,12 +375,44 @@ function readSavedWorkspace(): WorkspaceIdentity | null {
 }
 
 const manualPdfNames: Record<string, string> = {
-  cndt: 'cndt.pdf',
-  ceis_cgu: 'cgu_certidoes.pdf',
-  cartao_cnpj: 'receita_cnpj_comprovante.pdf',
-  sicaf: 'compras_gov.pdf',
-  simples_nacional: 'simples_nacional.pdf',
+  cndt: 'cndt',
+  ceis_cgu: 'cgu_certidoes',
+  cartao_cnpj: 'receita_cnpj_comprovante',
+  sicaf: 'compras_gov',
+  cadin: 'cadin',
+  simples_nacional: 'simples_nacional',
 };
+
+export function manualPdfName(siteCode: string, documentType: string): string | undefined {
+  const fileId = manualPdfNames[siteCode];
+  if (!fileId) return undefined;
+  if (documentType === 'CNPJ') {
+    return cnpjCertificateCatalog.find(item => item.base === fileId)?.file ?? `${fileId}.pdf`;
+  }
+  return `${fileId}.pdf`;
+}
+
+const certificateDisplayOrder = [
+  'sicaf',
+  'cadin',
+  'receita_inss_cnpj',
+  'receita_inss_cpf',
+  'fgts',
+  'cndt',
+  'inelegibilidade_cnj',
+  'ceis_cgu',
+  'cartao_cnpj',
+  'tcu_inidoneos',
+  'simples_nacional',
+];
+
+export function orderCertificateSites<T extends { codigo: string }>(sites: T[]): T[] {
+  const order = new Map(certificateDisplayOrder.map((code, index) => [code, index]));
+  return [...sites].sort((left, right) =>
+    (order.get(left.codigo) ?? Number.MAX_SAFE_INTEGER)
+    - (order.get(right.codigo) ?? Number.MAX_SAFE_INTEGER),
+  );
+}
 
 export function addRecentCnpj(history: string[], cnpj: string): string[] {
   const normalized = cnpj.trim();
@@ -218,12 +448,12 @@ export function movePdfInOrder(files: string[], filename: string, targetIndex: n
 
 export function Dashboard() {
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'consultation' | 'directory'>('consultation');
-  const [activeCertificateTab, setActiveCertificateTab] = useState<CertificateCategory>('Automáticas');
   const [savedWorkspace, setSavedWorkspace] = useState<WorkspaceIdentity | null>(readSavedWorkspace);
   const [workspaceId, setWorkspaceId] = useState(savedWorkspace?.id ?? '');
   const [workspaceName, setWorkspaceName] = useState(savedWorkspace?.name ?? '');
   const [workspaceNameInput, setWorkspaceNameInput] = useState('');
   const [workspaceFlow, setWorkspaceFlow] = useState<'register' | 'login'>('register');
+  const [workspaceSubmitting, setWorkspaceSubmitting] = useState(false);
   const [workspaceStatus, setWorkspaceStatus] = useState<'checking' | 'registering' | 'ready' | 'error'>(
     typeof window === 'undefined' ? 'ready' : savedWorkspace ? 'checking' : 'registering',
   );
@@ -232,11 +462,16 @@ export function Dashboard() {
   const [selectedSites, setSelectedSites] = useState<string[]>([]);
   const [documentType, setDocumentType] = useState<'CPF' | 'CNPJ'>('CNPJ');
   const [document, setDocument] = useState('');
+  const [documentError, setDocumentError] = useState('');
   const [recentCnpjs, setRecentCnpjs] = useState<string[]>([]);
   const [showCnpjHistory, setShowCnpjHistory] = useState(false);
   const [birthDate, setBirthDate] = useState('');
   const [notice, setNotice] = useState('');
   const [directoryQuery, setDirectoryQuery] = useState('');
+  const [customDirectory, setCustomDirectory] = useState<DirectoryEntry[]>([]);
+  const [directoryNameInput, setDirectoryNameInput] = useState('');
+  const [directoryTypeInput, setDirectoryTypeInput] = useState<DirectoryDocumentType>('CNPJ');
+  const [directoryDocumentInput, setDirectoryDocumentInput] = useState('');
   const [copiedDirectoryDocument, setCopiedDirectoryDocument] = useState('');
   const [busySite, setBusySite] = useState('');
   const [activeConsultationIds, setActiveConsultationIds] = useState<string[]>([]);
@@ -244,20 +479,36 @@ export function Dashboard() {
   const [activeSessionDocumentKey, setActiveSessionDocumentKey] = useState('');
   const [mergeOrder, setMergeOrder] = useState<string[]>([]);
   const [draggedPdf, setDraggedPdf] = useState<string | null>(null);
+  const [pdfPreview, setPdfPreview] = useState<{ consultationId: string; filename: string; url: string } | null>(null);
+  const [pdfViewerOpen, setPdfViewerOpen] = useState(false);
+  const [pdfPreviewLoading, setPdfPreviewLoading] = useState('');
+  const [pdfPreviewError, setPdfPreviewError] = useState('');
+  const [pdfDownloadLoading, setPdfDownloadLoading] = useState('');
+  const [confirmDeleteFilename, setConfirmDeleteFilename] = useState('');
   const [pdfDropActive, setPdfDropActive] = useState(false);
   const [uploadingPdfs, setUploadingPdfs] = useState(false);
+  const [uploadingManualPdf, setUploadingManualPdf] = useState('');
   const [merging, setMerging] = useState(false);
   const [captchaPrompts, setCaptchaPrompts] = useState<CaptchaPrompt[]>([]);
   const captcha = captchaPrompts[0] ?? null;
   const currentSession = consultations.find(consultation => consultation.id === activeConsultationId)
     ?? consultations[0]
     ?? null;
+  const currentMaskedDocument = maskDocumentForDisplay(documentType, document);
+  const currentDocumentKey = `${documentType}:${document.replace(/\D/g, '')}`;
+  const progressSession = document.replace(/\D/g, '')
+    && activeSessionDocumentKey === currentDocumentKey
+    ? currentSession
+    : null;
   const eligibleSites = sites.filter(site => site.document_types.includes(documentType));
-  const activeCategorySites = eligibleSites.filter(site => site.category === activeCertificateTab);
+  const orderedEligibleSites = orderCertificateSites(eligibleSites);
+  const manualEligibleSites = orderedEligibleSites.filter(site => Boolean(site.manual_mode));
+  const automatedEligibleSites = orderedEligibleSites.filter(site => !site.manual_mode);
   const selectableSites = eligibleSites.filter(
-    site => site.category === 'Automáticas' && site.integration_configured,
+    site => !site.manual_mode && site.integration_configured,
   );
-  const filteredDirectory = filterDirectoryEntries(companyDirectory, directoryQuery);
+  const allDirectoryEntries = [...customDirectory, ...companyDirectory];
+  const filteredDirectory = filterDirectoryEntries(allDirectoryEntries, directoryQuery);
 
   const availableMergeFiles = (currentSession?.arquivos_pdf ?? [])
     .filter(file => file.valido && file.nome.toLowerCase() !== 'certidoes_unificadas.pdf')
@@ -266,11 +517,104 @@ export function Dashboard() {
     ...mergeOrder.filter(filename => availableMergeFiles.includes(filename)),
     ...availableMergeFiles.filter(filename => !mergeOrder.includes(filename)),
   ];
+  const displayedPdfFiles = [
+    ...orderedMergeFiles,
+    ...(currentSession?.arquivos_pdf ?? [])
+      .map(file => file.nome)
+      .filter(filename => !orderedMergeFiles.includes(filename)),
+  ].flatMap(filename => {
+    const file = currentSession?.arquivos_pdf.find(item => item.nome === filename);
+    return file ? [file] : [];
+  });
+  const validPdfBases = new Set(
+    (currentSession?.arquivos_pdf ?? [])
+      .filter(file => file.valido)
+      .map(file => pdfBaseName(file.nome)),
+  );
+  const missingManualPdfCount = manualEligibleSites.filter(site => {
+    const fileBase = pdfBaseNames[site.codigo];
+    return fileBase ? !validPdfBases.has(fileBase) : false;
+  }).length;
+  const missingCnpjCertificates = currentSession?.documento_tipo === 'CNPJ'
+    ? cnpjCertificateCatalog.filter(item => !validPdfBases.has(item.base))
+    : [];
+  const cnpjCertificatesPresent = currentSession?.documento_tipo === 'CNPJ'
+    ? cnpjCertificateCatalog.length - missingCnpjCertificates.length
+    : 0;
+
+  useEffect(() => {
+    if (!pdfPreview) return undefined;
+    return () => URL.revokeObjectURL(pdfPreview.url);
+  }, [pdfPreview?.url]);
+
+  useEffect(() => {
+    if (pdfPreview && (
+      !currentSession
+      || currentSession.id !== pdfPreview.consultationId
+      || !currentSession.arquivos_pdf.some(file => file.nome === pdfPreview.filename && file.valido)
+    )) {
+      setPdfPreview(null);
+      setPdfViewerOpen(false);
+    }
+  }, [currentSession?.id, currentSession?.arquivos_pdf, pdfPreview]);
 
   function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
     const headers = new Headers(init.headers);
     if (workspaceId) headers.set('X-Workspace-ID', workspaceId);
     return fetch(input, { ...init, headers });
+  }
+
+  async function fetchSessionPdf(consultationId: string, filename: string) {
+    const response = await apiFetch(
+      `/api/v1/consultas/${consultationId}/arquivos/${encodeURIComponent(filename)}/visualizar`,
+    );
+    if (!response.ok) {
+      const payload = await response.json() as { detail?: string };
+      throw new Error(payload.detail || 'Não foi possível acessar o PDF.');
+    }
+    const pdf = await response.blob();
+    if (!pdf.type.toLowerCase().includes('pdf')) {
+      throw new Error('O servidor não retornou um PDF válido.');
+    }
+    return pdf;
+  }
+
+  async function previewSessionPdf(consultationId: string, filename: string) {
+    setPdfPreviewLoading(filename);
+    setPdfPreviewError('');
+    try {
+      setPdfPreview({
+        consultationId,
+        filename,
+        url: URL.createObjectURL(await fetchSessionPdf(consultationId, filename)),
+      });
+      setPdfViewerOpen(true);
+    } catch (previewError) {
+      setPdfPreviewError(
+        previewError instanceof Error ? previewError.message : 'Não foi possível abrir o PDF.',
+      );
+    } finally {
+      setPdfPreviewLoading('');
+    }
+  }
+
+  async function downloadSessionPdf(consultationId: string, filename: string) {
+    setPdfDownloadLoading(filename);
+    try {
+      const url = URL.createObjectURL(await fetchSessionPdf(consultationId, filename));
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      window.document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice(`${filename} baixado neste computador.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Não foi possível baixar o PDF.');
+    } finally {
+      setPdfDownloadLoading('');
+    }
   }
 
   useEffect(() => {
@@ -289,16 +633,9 @@ export function Dashboard() {
     if (!catalogResponse.ok || !consultationsResponse.ok) {
       throw new Error('Não foi possível carregar os dados locais.');
     }
-    const catalog = await catalogResponse.json() as { sites: Omit<Site, 'category'>[] };
+    const catalog = await catalogResponse.json() as { sites: Site[] };
     const history = await consultationsResponse.json() as { consultas: Consultation[] };
-    setSites(catalog.sites.map(site => ({
-      ...site,
-      category: site.manual_mode === 'token'
-        ? 'SICAF'
-        : site.manual_mode === 'captcha'
-          ? 'Manuais (CAPTCHA)'
-          : 'Automáticas',
-    })));
+    setSites(catalog.sites);
     setConsultations(history.consultas);
   }
 
@@ -336,8 +673,28 @@ export function Dashboard() {
     return () => window.clearInterval(poll);
   }, [workspaceId, workspaceStatus]);
 
+  useEffect(() => {
+    if (!workspaceId) {
+      setCustomDirectory([]);
+      return;
+    }
+    try {
+      const stored = window.localStorage.getItem(`sigi-certidoes-directory:${workspaceId}`);
+      const entries = stored ? JSON.parse(stored) as DirectoryEntry[] : [];
+      setCustomDirectory(entries.filter(entry =>
+        (entry.type === 'CPF' || entry.type === 'CNPJ')
+        && typeof entry.name === 'string'
+        && typeof entry.document === 'string',
+      ));
+    } catch {
+      setCustomDirectory([]);
+    }
+  }, [workspaceId]);
+
   async function registerWorkspace(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (workspaceSubmitting) return;
+    setWorkspaceSubmitting(true);
     try {
       const response = await fetch(
         workspaceFlow === 'login' ? '/api/v1/workspaces/login' : '/api/v1/workspaces',
@@ -359,6 +716,8 @@ export function Dashboard() {
       setNotice('');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Não foi possível criar o espaço de trabalho.');
+    } finally {
+      setWorkspaceSubmitting(false);
     }
   }
 
@@ -373,9 +732,54 @@ export function Dashboard() {
     }
   }
 
+  function registerDirectoryEntry(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = directoryNameInput.trim();
+    const document = formatDirectoryDocument(directoryDocumentInput, directoryTypeInput);
+    const digits = document.replace(/\D/g, '');
+    const valid = directoryTypeInput === 'CPF'
+      ? validateDirectoryCpf(document)
+      : validateDirectoryCnpj(document);
+
+    if (!name) {
+      setNotice('Informe o nome da empresa ou pessoa.');
+      return;
+    }
+    if (!valid) {
+      setNotice(`${directoryTypeInput} inválido. Confira os dígitos verificadores.`);
+      return;
+    }
+    if (allDirectoryEntries.some(entry => entry.document.replace(/\D/g, '') === digits)) {
+      setNotice('Este CPF/CNPJ já está cadastrado na lista.');
+      return;
+    }
+    if (!workspaceId) {
+      setNotice('Entre em um espaço de trabalho antes de cadastrar.');
+      return;
+    }
+
+    const entry: DirectoryEntry = { name, document, type: directoryTypeInput };
+    const updated = [entry, ...customDirectory];
+    try {
+      window.localStorage.setItem(
+        `sigi-certidoes-directory:${workspaceId}`,
+        JSON.stringify(updated),
+      );
+      setCustomDirectory(updated);
+      setDirectoryNameInput('');
+      setDirectoryDocumentInput('');
+      setDirectoryTypeInput('CNPJ');
+      setDirectoryQuery('');
+      setNotice(`${directoryTypeInput} cadastrado em Empresas e pessoas.`);
+    } catch {
+      setNotice('Não foi possível salvar o cadastro neste navegador.');
+    }
+  }
+
   function useDirectoryEntry(entry: DirectoryEntry) {
     setDocumentType(entry.type);
     setDocument(entry.document);
+    setDocumentError('');
     setBirthDate('');
     setShowCnpjHistory(false);
     setNotice(`${entry.type} de ${entry.name} preenchido. Selecione as certidões para iniciar a consulta.`);
@@ -430,8 +834,9 @@ export function Dashboard() {
   }, [activeConsultationIds, workspaceId]);
 
   async function startConsultation(siteCodes: string[]) {
-    if (!document.trim()) {
-      setNotice('Informe o CPF/CNPJ antes de iniciar uma consulta.');
+    const validationError = getDocumentError(documentType, document, true);
+    if (validationError) {
+      setDocumentError(validationError);
       return;
     }
     if (!siteCodes.length) {
@@ -443,7 +848,7 @@ export function Dashboard() {
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
-      const nomeDocumento = findDirectoryName(document);
+      const nomeDocumento = findDirectoryName(document, allDirectoryEntries);
       const response = await apiFetch('/api/v1/consultas', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -475,8 +880,9 @@ export function Dashboard() {
   }
 
   async function openManualPortal(site: Site) {
-    if (!document.trim()) {
-      setNotice('Informe o CPF/CNPJ antes de abrir o portal.');
+    const validationError = getDocumentError(documentType, document, true);
+    if (validationError) {
+      setDocumentError(validationError);
       return;
     }
     const portalTab = window.open('about:blank', '_blank');
@@ -484,12 +890,14 @@ export function Dashboard() {
       setNotice('O navegador bloqueou a nova aba. Permita pop-ups para este painel e tente novamente.');
       return;
     }
+    portalTab.opener = null;
+    portalTab.location.href = site.url;
     setBusySite(site.codigo);
     setNotice('Preparando a pasta da consulta e abrindo o portal oficial…');
     try {
       const documentKey = `${documentType}:${document.replace(/\D/g, '')}`;
       const reuseActiveSession = activeConsultationId && activeSessionDocumentKey === documentKey;
-      const nomeDocumento = findDirectoryName(document);
+      const nomeDocumento = findDirectoryName(document, allDirectoryEntries);
       const response = await apiFetch('/api/v1/consultas/manual', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -504,13 +912,21 @@ export function Dashboard() {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || 'Não foi possível abrir a sessão manual.');
       if (documentType === 'CNPJ') setRecentCnpjs(current => addRecentCnpj(current, document));
-      portalTab.location.href = payload.url;
       setActiveConsultationId(payload.consulta_id);
       setActiveSessionDocumentKey(documentKey);
-      await loadData();
-      setNotice(`Portal aberto. Emita o PDF oficial e envie ${payload.nome_pdf} pelo histórico; ele será colocado na pasta desta consulta no servidor.`);
+      try {
+        await loadData();
+      } catch (error) {
+        const detail = error instanceof Error ? `: ${error.message}` : '.';
+        setNotice(`O portal foi aberto, mas não foi possível atualizar o painel${detail}`);
+        return;
+      }
+      const manualInstructions = site.manual_mode === 'token'
+        ? 'autentique com certificado digital, emita e baixe o PDF'
+        : 'preencha o documento, resolva o CAPTCHA e baixe o PDF';
+      setNotice(`Portal aberto no navegador deste computador. ${manualInstructions}; depois use “Enviar ${payload.nome_pdf}” neste card para salvá-lo na pasta da consulta no servidor.`);
     } catch (error) {
-      portalTab.close();
+      portalTab?.close();
       setNotice(error instanceof Error ? error.message : 'Erro ao abrir o portal oficial.');
     } finally {
       setBusySite('');
@@ -523,15 +939,21 @@ export function Dashboard() {
       setNotice('O navegador bloqueou a nova aba. Permita pop-ups para este painel e tente novamente.');
       return;
     }
+    portalTab.location.href = site.url;
     try {
       const consultation = consultations.find(item => item.id === consultationId);
       if (!consultation) throw new Error('Não foi possível localizar a pasta desta consulta.');
       const response = await apiFetch(`/api/v1/consultas/${consultationId}/sites/simples_nacional/manual`, { method: 'POST' });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || 'Não foi possível abrir a contingência manual.');
-      portalTab.location.href = payload.url || site.url;
       setActiveConsultationId(consultationId);
-      await loadData();
+      try {
+        await loadData();
+      } catch (error) {
+        const detail = error instanceof Error ? `: ${error.message}` : '.';
+        setNotice(`O portal foi aberto, mas não foi possível atualizar o painel${detail}`);
+        return;
+      }
       setNotice(`Portal aberto. Emita o PDF oficial e envie ${payload.nome_pdf} pelo histórico; ele será colocado na pasta desta consulta no servidor.`);
     } catch (error) {
       portalTab.close();
@@ -553,7 +975,12 @@ export function Dashboard() {
   }
 
   function toggleAllEligible() {
-    setSelectedSites(selectedSites.length === selectableSites.length ? [] : selectableSites.map(site => site.codigo));
+    const selectableCodes = selectableSites.map(site => site.codigo);
+    const allSelected = selectableCodes.length > 0
+      && selectableCodes.every(code => selectedSites.includes(code));
+    setSelectedSites(current => allSelected
+      ? current.filter(code => !selectableCodes.includes(code))
+      : [...new Set([...current, ...selectableCodes])]);
   }
 
   async function downloadConsultationZip(consultationId: string) {
@@ -579,6 +1006,9 @@ export function Dashboard() {
   }
 
   async function uploadManualPdf(consultationId: string, siteCode: string, file: File) {
+    const uploadKey = `${consultationId}:${siteCode}`;
+    if (uploadingManualPdf) return;
+    setUploadingManualPdf(uploadKey);
     try {
       const response = await apiFetch(
         `/api/v1/consultas/${consultationId}/sites/${siteCode}/upload`,
@@ -590,6 +1020,8 @@ export function Dashboard() {
       await loadData();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Erro ao enviar o PDF.');
+    } finally {
+      setUploadingManualPdf('');
     }
   }
 
@@ -632,7 +1064,6 @@ export function Dashboard() {
   }
 
   async function deleteSessionPdf(consultationId: string, filename: string) {
-    if (!window.confirm(`Excluir ${filename} da pasta desta consulta?`)) return;
     try {
       const response = await apiFetch(
         `/api/v1/consultas/${consultationId}/arquivos/${encodeURIComponent(filename)}`,
@@ -640,6 +1071,7 @@ export function Dashboard() {
       );
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || 'Não foi possível excluir o PDF.');
+      setConfirmDeleteFilename('');
       setNotice(`${filename} excluído da pasta da consulta.`);
       await loadData();
     } catch (error) {
@@ -718,30 +1150,63 @@ export function Dashboard() {
     return <main className="workspace-onboarding"><section className="panel" aria-labelledby="workspace-title">
       <div className="panel-body">
         <img className="workspace-logo" src={sigiLogo} alt="SIGi Certidões" />
-        <h1 id="workspace-title">{workspaceFlow === 'login' ? 'Entrar no espaço existente' : 'Criar seu espaço de trabalho'}</h1>
-        <p>{workspaceFlow === 'login'
-          ? 'Informe exatamente o nome usado no cadastro para acessar o histórico e os arquivos desse espaço.'
-          : 'Escolha um nome para identificar seu painel. O navegador guardará um identificador para reabrir este espaço nas próximas visitas.'}</p>
-        <form onSubmit={event => void registerWorkspace(event)}>
+        <h1 id="workspace-title">Espaço de trabalho</h1>
+        <div className="workspace-tabs" role="tablist" aria-label="Ação do espaço">
+          <button
+            id="workspace-register-tab"
+            className={workspaceFlow === 'register' ? 'is-active' : ''}
+            type="button"
+            role="tab"
+            aria-selected={workspaceFlow === 'register'}
+            aria-controls="workspace-form"
+            onClick={() => {
+              setWorkspaceFlow('register');
+              setWorkspaceNameInput('');
+              setNotice('');
+            }}
+          >
+            Criar espaço
+          </button>
+          <button
+            id="workspace-login-tab"
+            className={workspaceFlow === 'login' ? 'is-active' : ''}
+            type="button"
+            role="tab"
+            aria-selected={workspaceFlow === 'login'}
+            aria-controls="workspace-form"
+            onClick={() => {
+              setWorkspaceFlow('login');
+              setWorkspaceNameInput('');
+              setNotice('');
+            }}
+          >
+            Entrar com nome
+          </button>
+        </div>
+        <p className="workspace-description">
+          {workspaceFlow === 'login'
+            ? 'Informe o nome do espaço que deseja acessar.'
+            : 'Informe um nome para criar o seu espaço.'}
+        </p>
+        <form id="workspace-form" role="tabpanel" aria-labelledby={workspaceFlow === 'login' ? 'workspace-login-tab' : 'workspace-register-tab'} onSubmit={event => void registerWorkspace(event)}>
           <div className="field">
-            <label htmlFor="workspace-name">Nome cadastrado</label>
-            <input id="workspace-name" value={workspaceNameInput} onChange={event => setWorkspaceNameInput(event.target.value)} maxLength={40} required autoComplete="nickname" />
+            <label htmlFor="workspace-name">Nome do espaço</label>
+            <input
+              id="workspace-name"
+              value={workspaceNameInput}
+              onChange={event => setWorkspaceNameInput(event.target.value)}
+              maxLength={40}
+              required
+              autoComplete="nickname"
+              placeholder="Ex.: Financeiro"
+            />
           </div>
           {notice && <div className="notice" role="status">{notice}</div>}
-          <button className="primary" type="submit">{workspaceFlow === 'login' ? 'Entrar' : 'Criar espaço'}</button>
+          <button className="primary workspace-submit" type="submit" disabled={workspaceSubmitting}>
+            {workspaceSubmitting ? 'Acessando…' : workspaceFlow === 'login' ? 'Entrar' : 'Criar espaço'}
+          </button>
         </form>
-        <p className="field-hint">O nome é a única forma de entrada neste espaço: qualquer pessoa que o conheça pode acessar o histórico e os arquivos. Não use dados sensíveis se isso não for adequado.</p>
-        <button
-          className="text-button"
-          type="button"
-          onClick={() => {
-            setWorkspaceFlow(current => current === 'register' ? 'login' : 'register');
-            setWorkspaceNameInput('');
-            setNotice('');
-          }}
-        >
-          {workspaceFlow === 'login' ? 'Criar um novo espaço' : 'Já tem cadastro? Entrar com nome'}
-        </button>
+        <p className="workspace-security">O nome identifica o espaço e não funciona como autenticação.</p>
       </div>
     </section></main>;
   }
@@ -760,15 +1225,12 @@ export function Dashboard() {
       </header>
       <main className={`layout${selectedSites.length ? ' has-selection' : ''}`}>
         <section className="main-column">
-          <div className="eyebrow">Consultas externas</div>
-          <div className="heading">
-            <div><h1>Central de certidões</h1><p>Selecione uma certidão para abrir o portal e emitir o documento.</p></div>
-            <time className="date">{new Intl.DateTimeFormat('pt-BR', { dateStyle: 'full' }).format(new Date())}</time>
-          </div>
-          <nav className="directory-tabs" aria-label="Seções do painel">
+          <nav className="directory-tabs" role="tablist" aria-label="Seções do painel">
             <button
               className={activeWorkspaceTab === 'consultation' ? 'is-active' : ''}
               type="button"
+              role="tab"
+              aria-selected={activeWorkspaceTab === 'consultation'}
               aria-current={activeWorkspaceTab === 'consultation' ? 'page' : undefined}
               onClick={() => setActiveWorkspaceTab('consultation')}
             >
@@ -777,11 +1239,13 @@ export function Dashboard() {
             <button
               className={activeWorkspaceTab === 'directory' ? 'is-active' : ''}
               type="button"
+              role="tab"
+              aria-selected={activeWorkspaceTab === 'directory'}
               aria-current={activeWorkspaceTab === 'directory' ? 'page' : undefined}
               onClick={() => setActiveWorkspaceTab('directory')}
             >
               Empresas e pessoas
-              <span>{companyDirectory.length}</span>
+              <span>{allDirectoryEntries.length}</span>
             </button>
           </nav>
           {activeWorkspaceTab === 'directory' ? (
@@ -789,12 +1253,55 @@ export function Dashboard() {
               <div className="panel-head">
                 <div>
                   <h2 id="directory-title">Empresas e pessoas</h2>
-                  <p className="directory-summary">{filteredDirectory.length} de {companyDirectory.length} cadastros · {companyDirectory.filter(entry => entry.type === 'CNPJ').length} CNPJs · {companyDirectory.filter(entry => entry.type === 'CPF').length} CPFs</p>
+                  <p className="directory-summary">{filteredDirectory.length} de {allDirectoryEntries.length} cadastros · {allDirectoryEntries.filter(entry => entry.type === 'CNPJ').length} CNPJs · {allDirectoryEntries.filter(entry => entry.type === 'CPF').length} CPFs</p>
                 </div>
               </div>
-              <div className="directory-notice" role="note">
-                Esta lista fica disponível para quem tiver o nome deste espaço de trabalho, que não exige senha. A EDP, repetida com o mesmo CNPJ na lista original, aparece uma vez.
-              </div>
+              <section className="directory-register" aria-labelledby="directory-register-title">
+                <div className="directory-register-heading">
+                  <h3 id="directory-register-title">Cadastrar documento</h3>
+                  <span>Disponível neste espaço</span>
+                </div>
+                <form className="directory-register-form" onSubmit={registerDirectoryEntry}>
+                  <div className="field">
+                    <label htmlFor="directory-name">Nome</label>
+                    <input
+                      id="directory-name"
+                      value={directoryNameInput}
+                      onChange={event => setDirectoryNameInput(event.target.value)}
+                      maxLength={120}
+                      required
+                      autoComplete="organization"
+                      placeholder="Nome da empresa ou pessoa"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="directory-type">Tipo</label>
+                    <select
+                      id="directory-type"
+                      value={directoryTypeInput}
+                      onChange={event => {
+                        setDirectoryTypeInput(event.target.value as DirectoryDocumentType);
+                        setDirectoryDocumentInput('');
+                      }}
+                    >
+                      <option value="CNPJ">CNPJ</option>
+                      <option value="CPF">CPF</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="directory-document">Documento</label>
+                    <input
+                      id="directory-document"
+                      value={directoryDocumentInput}
+                      onChange={event => setDirectoryDocumentInput(formatDirectoryDocument(event.target.value, directoryTypeInput))}
+                      inputMode="numeric"
+                      required
+                      placeholder={directoryTypeInput === 'CPF' ? '000.000.000-00' : '00.000.000/0000-00'}
+                    />
+                  </div>
+                  <button className="primary directory-register-button" type="submit">Cadastrar</button>
+                </form>
+              </section>
               {notice && <div className="notice directory-feedback" role="status">{notice}</div>}
               <div className="directory-search">
                 <label htmlFor="directory-search">Buscar por nome ou documento</label>
@@ -822,7 +1329,7 @@ export function Dashboard() {
                       >
                         {copiedDirectoryDocument === entry.document ? 'Copiado' : 'Copiar'}
                       </button>
-                      <button className="primary small-button" type="button" onClick={() => useDirectoryEntry(entry)}>
+                      <button className="outline-button small-button" type="button" onClick={() => useDirectoryEntry(entry)}>
                         Usar na consulta
                       </button>
                     </div>
@@ -839,19 +1346,28 @@ export function Dashboard() {
               <div className="panel-head"><h2 id="form-title">Documento</h2><span>CPF/CNPJ não é persistido em claro</span></div>
               <div className="panel-body">
                 <div className="field-row">
-                  <div className="field"><label htmlFor="tipo">Tipo</label><select id="tipo" value={documentType} onChange={event => { setDocumentType(event.target.value as 'CPF' | 'CNPJ'); setDocument(''); setBirthDate(''); }}><option value="CNPJ">CNPJ</option><option value="CPF">CPF</option></select></div>
+                  <div className="field"><label htmlFor="tipo">Tipo</label><select id="tipo" value={documentType} onChange={event => { setDocumentType(event.target.value as 'CPF' | 'CNPJ'); setDocument(''); setDocumentError(''); setBirthDate(''); }}><option value="CNPJ">CNPJ</option><option value="CPF">CPF</option></select></div>
                   <div className={`field document-field${showCnpjHistory && documentType === 'CNPJ' && recentCnpjs.length ? ' history-open' : ''}`}>
                     <label htmlFor="documento">Documento</label>
                     <input
                       id="documento"
                       value={document}
-                      onChange={event => setDocument(event.target.value)}
+                      onChange={event => {
+                        const formatted = formatDirectoryDocument(event.target.value, documentType);
+                        setDocument(formatted);
+                        setDocumentError(getDocumentError(documentType, formatted));
+                      }}
                       onFocus={() => setShowCnpjHistory(documentType === 'CNPJ' && recentCnpjs.length > 0)}
-                      onBlur={() => setShowCnpjHistory(false)}
+                      onBlur={() => {
+                        setShowCnpjHistory(false);
+                        setDocumentError(getDocumentError(documentType, document, true));
+                      }}
                       onKeyDown={event => { if (event.key === 'Escape') setShowCnpjHistory(false); }}
                       autoComplete="off"
                       inputMode="numeric"
                       placeholder={documentType === 'CPF' ? '000.000.000-00' : '00.000.000/0000-00'}
+                      aria-invalid={Boolean(documentError)}
+                      aria-describedby={documentError ? 'documento-error' : undefined}
                       role="combobox"
                       aria-autocomplete="list"
                       aria-expanded={showCnpjHistory && documentType === 'CNPJ' && recentCnpjs.length > 0}
@@ -868,13 +1384,14 @@ export function Dashboard() {
                             role="option"
                             aria-selected={document === cnpj}
                             onMouseDown={event => event.preventDefault()}
-                            onClick={() => { setDocument(cnpj); setShowCnpjHistory(false); }}
+                            onClick={() => { setDocument(cnpj); setDocumentError(''); setShowCnpjHistory(false); }}
                           >
                             {cnpj}
                           </button>
                         ))}
                       </div>
                     )}
+                    {documentError && <p className="field-error" id="documento-error" role="alert">{documentError}</p>}
                   </div>
                 </div>
                 <div className="field-hint">Digite o documento; ele será enviado somente aos portais selecionados.</div>
@@ -885,156 +1402,114 @@ export function Dashboard() {
             <section className="panel" aria-labelledby="sites-title">
               <div className="panel-head">
                 <h2 id="sites-title">Certidões disponíveis</h2>
-                {activeCertificateTab === 'Automáticas' && (
-                  <button
-                    className="text-button"
-                    type="button"
-                    disabled={!selectableSites.length}
-                    onClick={toggleAllEligible}
-                  >
-                    {selectableSites.length > 0 && selectableSites.every(site => selectedSites.includes(site.codigo))
-                      ? 'Desmarcar disponíveis'
-                      : 'Selecionar disponíveis'}
-                  </button>
-                )}
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={!selectableSites.length}
+                  onClick={toggleAllEligible}
+                >
+                  {selectableSites.length > 0 && selectableSites.every(site => selectedSites.includes(site.codigo))
+                    ? 'Desmarcar automáticas'
+                    : 'Selecionar automáticas'}
+                </button>
               </div>
-              <div className="border-b border-slate-200 px-4">
-                <div className="flex gap-6 overflow-x-auto" role="tablist" aria-label="Categorias de certidões">
-                  {(['Automáticas', 'Manuais (CAPTCHA)', 'SICAF'] as CertificateCategory[]).map(category => (
-                    <button
-                      key={category}
-                      id={`certificate-tab-${category}`}
-                      className={`whitespace-nowrap border-b-2 px-1 py-3 text-sm font-semibold transition-colors ${
-                        activeCertificateTab === category
-                          ? 'border-blue-600 text-blue-600'
-                          : 'border-transparent text-slate-500 hover:text-slate-800'
-                      }`}
-                      type="button"
-                      role="tab"
-                      aria-selected={activeCertificateTab === category}
-                      aria-controls="certificate-tab-panel"
-                      onClick={() => setActiveCertificateTab(category)}
-                    >
-                      {category}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div
-                className="portal-list"
-                id="certificate-tab-panel"
-                role="tabpanel"
-                aria-labelledby={`certificate-tab-${activeCertificateTab}`}
-              >
-                {activeCertificateTab === 'Automáticas' && activeCategorySites.map(certidao => (
-                  <CertidaoItem
-                    key={certidao.codigo}
-                    certidao={certidao}
-                    selecionada={selectedSites.includes(certidao.codigo)}
-                    disabled={Boolean(busySite) || !certidao.integration_configured}
-                    onChange={updateSelectedSite}
-                  />
-                ))}
-                {activeCertificateTab === 'Manuais (CAPTCHA)' && (
-                  <>
-                    <div className="panel-head manual-captcha-head">
-                      <div>
-                        <h3>Emissão manual no portal oficial</h3>
-                        <p>Emita e baixe o PDF oficial; depois envie-o pelo histórico para colocá-lo na pasta desta consulta.</p>
-                      </div>
-                      <span className="manual-badge inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-900">
-                        100% manual
-                      </span>
+              <div className="portal-list" aria-label="Certidões em ordem de emissão">
+                {manualEligibleSites.length > 0 && (
+                  <section className="portal-group" aria-labelledby="manual-sites-title">
+                    <div className="portal-group-heading portal-group-heading-manual">
+                      <h3 id="manual-sites-title">Manuais (você envia o PDF)</h3>
+                      <span className="portal-group-count">{missingManualPdfCount} PDFs faltando</span>
                     </div>
-                    {activeCategorySites.map(site => (
-                      <article className="portal-row mb-4 gap-4 p-6" key={site.codigo}>
-                        <span className="manual-site-icon" aria-hidden="true">↗</span>
-                        <div className="portal-details">
-                          <strong>{site.nome}</strong>
+                    {manualEligibleSites.map(site => {
+                  const andamento = progressSession?.sites.find(item => item.codigo === site.codigo);
+                  const mensagemCaptcha = captchaPrompts.find(prompt =>
+                    prompt.consulta_id === progressSession?.id
+                    && prompt.site_codigo === site.codigo,
+                  )?.mensagem;
+                  const isToken = site.manual_mode === 'token';
+                  const manualFilename = manualPdfName(site.codigo, documentType);
+                  const manualUploadSession = site.manual_mode && manualFilename
+                    ? pendingManualUploadSession(
+                      progressSession,
+                      site.codigo,
+                      documentType,
+                      currentMaskedDocument,
+                    )
+                    : null;
+                  return (
+                    <article className="portal-row manual-certificate-option" key={site.codigo}>
+                      <span className={`manual-site-icon${isToken ? ' token-site-icon' : ''}`} aria-hidden="true">
+                        <svg viewBox="0 0 24 24" focusable="false">
+                          {isToken
+                            ? <><rect x="5" y="10" width="14" height="11" rx="2" /><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3" /></>
+                            : <><path d="M14 4h6v6M20 4l-9 9" /><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" /></>}
+                        </svg>
+                      </span>
+                      <div className="portal-details">
+                        <strong>{site.nome}</strong>
+                        <span className="portal-card-meta">
                           <span className="site-org">{site.orgao}</span>
-                          <span className="portal-meta">Portal oficial · {site.captcha}</span>
-                        </div>
-                        <div className="portal-actions">
-                          <button
-                            className="primary small-button"
-                            type="button"
-                            disabled={Boolean(busySite)}
-                            onClick={() => void openManualPortal(site)}
-                          >
-                            Abrir site
-                          </button>
-                        </div>
-                      </article>
-                    ))}
-                  </>
-                )}
-                {activeCertificateTab === 'SICAF' && activeCategorySites.map(site => (
-                  <div className="portal-row mb-4 gap-4 p-6" key={site.codigo}>
-                    <span className="manual-site-icon token-site-icon" aria-hidden="true">🔐</span>
-                    <div className="portal-details">
-                      <strong>{site.nome}</strong>
-                      <span className="site-org">{site.orgao}</span>
-                      <span className="portal-meta">
-                        Autentique e baixe {manualPdfNames[site.codigo]} no seu computador; depois envie o PDF pelo histórico.
-                      </span>
-                    </div>
-                    <div className="portal-actions">
-                      <button
-                        className="primary small-button"
-                        type="button"
-                        disabled={Boolean(busySite)}
-                        onClick={() => void openManualPortal(site)}
-                      >
-                        Abrir SICAF
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {!activeCategorySites.length && (
-                  <div className="recent-empty">Nenhuma certidão desta categoria disponível para {documentType}.</div>
-                )}
-              </div>
-            </section>
-            <section className="panel" aria-labelledby="recent-title">
-              <div className="panel-head"><h2 id="recent-title">Histórico de consultas</h2><span>Últimas 25</span></div>
-              <div className="recent-list">
-                {!consultations.length && <div className="recent-empty">Nenhuma consulta iniciada ainda.</div>}
-                {consultations.map(consultation => (
-                  <article className="recent-item" key={consultation.id}>
-                    <div className="recent-top">
-                      <div>
-                        <div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}{consultation.nome ? ` · ${consultation.nome}` : ''}</div>
-                        <div className="recent-time">{new Date(consultation.iniciado_em).toLocaleString('pt-BR')} · {consultation.status}</div>
+                          <ExecutionModeBadge mode={site.execution_mode} />
+                          {isToken && <span className="portal-meta">Certificado digital</span>}
+                        </span>
+                        <SiteProgress certidao={site} andamento={andamento} mensagemCaptcha={mensagemCaptcha} />
+                        {manualUploadSession && manualFilename && (
+                          <div className="manual-upload-session" key={manualUploadSession.id}>
+                            <span className="manual-upload-session-label">
+                              {manualUploadSession.documento_mascarado} · {new Date(manualUploadSession.iniciado_em).toLocaleString('pt-BR')}
+                            </span>
+                            <ManualPdfUpload
+                              filename={manualFilename}
+                              disabled={uploadingManualPdf === `${manualUploadSession.id}:${site.codigo}`}
+                              prominent
+                              onSelect={file => void uploadManualPdf(manualUploadSession.id, site.codigo, file)}
+                            />
+                          </div>
+                        )}
                       </div>
-                      {consultation.arquivos_pdf.some(file => file.valido) && <button className="text-button" type="button" onClick={() => void downloadConsultationZip(consultation.id)}>Baixar ZIP</button>}
-                    </div>
-                    {consultation.sites.map(site => {
-                      const manualSimpleFallback = site.codigo === 'simples_nacional' && site.status === 'erro';
-                      const simplePortal = manualSimpleFallback ? sites.find(item => item.codigo === site.codigo) : undefined;
-                      return <div className="recent-site" key={site.codigo}>
-                        <span>{sites.find(item => item.codigo === site.codigo)?.nome || site.codigo}</span>
-                        <span className={`site-state state-${site.status}`}>{site.status}</span>
-                        {site.resultado?.detalhe && <span className="recent-time">{site.resultado.detalhe}</span>}
-                        {site.resultado?.pdf_sha256 && <span className="recent-time">SHA-256: {site.resultado.pdf_sha256}</span>}
-                        {site.resultado?.erro && <span className="site-error">{site.resultado.erro}</span>}
-                        {manualPdfNames[site.codigo] && site.status === 'aguardando_manual' && <label className="text-button manual-upload">
-                          Enviar {manualPdfNames[site.codigo]}
-                          <input
-                            type="file"
-                            accept="application/pdf,.pdf"
-                            aria-label={`Enviar ${manualPdfNames[site.codigo]}`}
-                            onChange={event => {
-                              const file = event.target.files?.[0];
-                              if (file) void uploadManualPdf(consultation.id, site.codigo, file);
-                              event.target.value = '';
-                            }}
-                          />
-                        </label>}
-                        {simplePortal && <button className="text-button" type="button" onClick={() => void continueSimpleManually(consultation.id, simplePortal)}>Continuar manualmente nesta sessão</button>}
-                      </div>;
+                      <div className="portal-actions">
+                        <button
+                          className="integration-link portal-button small-button"
+                          type="button"
+                          disabled={Boolean(busySite)}
+                          onClick={() => void openManualPortal(site)}
+                        >
+                          {isToken ? (site.codigo === 'sicaf' ? 'Abrir SICAF' : 'Abrir Cadin') : 'Abrir site'}
+                        </button>
+                      </div>
+                    </article>
+                  );
                     })}
-                  </article>
-                ))}
+                  </section>
+                )}
+                {automatedEligibleSites.length > 0 && (
+                  <section className="portal-group" aria-labelledby="automated-sites-title">
+                    <div className="portal-group-heading portal-group-heading-automatic">
+                      <h3 id="automated-sites-title">Automáticas</h3>
+                    </div>
+                    {automatedEligibleSites.map(site => {
+                      const andamento = progressSession?.sites.find(item => item.codigo === site.codigo);
+                      const mensagemCaptcha = captchaPrompts.find(prompt =>
+                        prompt.consulta_id === progressSession?.id
+                        && prompt.site_codigo === site.codigo,
+                      )?.mensagem;
+                      return (
+                        <CertidaoItem
+                          key={site.codigo}
+                          certidao={site}
+                          selecionada={selectedSites.includes(site.codigo)}
+                          disabled={Boolean(busySite) || !site.integration_configured}
+                          andamento={andamento}
+                          mensagemCaptcha={mensagemCaptcha}
+                          onChange={updateSelectedSite}
+                        />
+                      );
+                    })}
+                  </section>
+                )}
+                {!orderedEligibleSites.length && (
+                  <div className="recent-empty">Nenhuma certidão disponível para {documentType}.</div>
+                )}
               </div>
             </section>
           </div>
@@ -1042,32 +1517,25 @@ export function Dashboard() {
         </section>
         <aside className="sidebar" aria-label="Informações">
           <section className="side-callout session-files" aria-live="polite" aria-labelledby="session-files-title">
-            <strong id="session-files-title">Arquivos da consulta</strong>
+            <strong id="session-files-title">Unir PDFs</strong>
             {!currentSession && <p>Inicie uma consulta para acompanhar os PDFs.</p>}
             {currentSession && <>
-              <p>A pasta da consulta é criada no servidor. Os PDFs automáticos e os enviados pelo histórico ficam juntos nela e podem ser unidos abaixo.</p>
-              <ul className="session-file-list">{currentSession.sites.filter(site => manualPdfNames[site.codigo]).map(site => <li key={site.codigo}>
-                <span className="session-file-valid" aria-hidden="true">↓</span>
-                <span className="session-file-name">{site.codigo}: {manualPdfNames[site.codigo]}</span>
-              </li>)}</ul>
-              {currentSession.arquivos_pdf.length > 0
-                ? <ul className="session-file-list">{currentSession.arquivos_pdf.map(file => <li key={file.nome}>
-                  <span className={file.valido ? 'session-file-valid' : 'session-file-invalid'} aria-hidden="true">{file.valido ? '✓' : '!'}</span>
-                  <span className="session-file-name">{file.nome}</span>
-                  <small>{file.valido ? `${(file.tamanho / 1024).toFixed(1)} KB` : 'PDF inválido'}</small>
-                  <button
-                    className="pdf-delete-button"
-                    type="button"
-                    aria-label={`Excluir ${file.nome}`}
-                    onClick={() => void deleteSessionPdf(currentSession.id, file.nome)}
-                  >
-                    Excluir
-                  </button>
-                </li>)}</ul>
-                : <p className="session-files-empty">Aguardando PDFs nesta sessão…</p>}
-              <section className="pdf-merge" aria-labelledby="pdf-merge-title">
-                <strong id="pdf-merge-title">Unir PDFs da sessão</strong>
-                <p>Arraste PDFs do computador para adicionar à sessão. Arraste os itens abaixo para ordenar:</p>
+              <p>Visualize ou baixe os PDFs, use as setas para organizar e exclua arquivos inválidos ou desnecessários.</p>
+              <div className="pdf-merge">
+                <p>Adicione outros PDFs arrastando-os para a área abaixo ou clicando nela.</p>
+                {currentSession.documento_tipo === 'CNPJ' && (
+                  <section className="cnpj-pdf-summary" aria-label="Resumo das certidões de CNPJ">
+                    <strong>{cnpjCertificatesPresent} de 10 certidões</strong>
+                    {missingCnpjCertificates.length > 0 && (
+                      <div>
+                        <span>Ausentes:</span>
+                        <ul>
+                          {missingCnpjCertificates.map(item => <li key={item.file}>{item.label}</li>)}
+                        </ul>
+                      </div>
+                    )}
+                  </section>
+                )}
                 <label
                   className={`pdf-dropzone${pdfDropActive ? ' is-active' : ''}`}
                   onDragEnter={event => { event.preventDefault(); setPdfDropActive(true); }}
@@ -1096,40 +1564,155 @@ export function Dashboard() {
                     }}
                   />
                 </label>
-                {orderedMergeFiles.length > 0
-                  ? <ol className="pdf-merge-list">{orderedMergeFiles.map((filename, index) => <li
-                    key={filename}
-                    draggable
-                    onDragStart={event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', filename); setDraggedPdf(filename); }}
-                    onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; }}
-                    onDrop={event => { event.preventDefault(); dropPdfOn(filename); }}
-                    onDragEnd={() => setDraggedPdf(null)}
-                    className={draggedPdf === filename ? 'is-dragged' : ''}
-                  >
-                    <span className="pdf-merge-grip" aria-hidden="true">⠿</span>
-                    <span className="pdf-merge-number">{index + 1}.</span>
-                    <span className="pdf-merge-filename">{filename}</span>
-                    <span className="pdf-merge-move">
-                      <button type="button" aria-label={`Mover ${filename} para cima`} disabled={index === 0} onClick={() => setMergeOrder(movePdfInOrder(orderedMergeFiles, filename, index - 1))}>↑</button>
-                      <button type="button" aria-label={`Mover ${filename} para baixo`} disabled={index === orderedMergeFiles.length - 1} onClick={() => setMergeOrder(movePdfInOrder(orderedMergeFiles, filename, index + 1))}>↓</button>
-                    </span>
-                  </li>)}</ol>
-                  : <p className="session-files-empty">Salve pelo menos dois PDFs válidos para habilitar a união.</p>}
-                <button className="primary small-button pdf-merge-button" type="button" disabled={orderedMergeFiles.length < 2 || merging} onClick={() => void mergeSessionPdfs()}>
-                  {merging ? 'Unindo PDFs…' : 'Unir e baixar PDF único'}
-                </button>
-              </section>
-              <button className="primary small-button" type="button" disabled={!currentSession.arquivos_pdf.some(file => file.valido)} onClick={() => void downloadConsultationZip(currentSession.id)}>Baixar ZIP para este computador</button>
+                {displayedPdfFiles.length > 0
+                  ? <ol className="pdf-merge-list">{displayedPdfFiles.map(file => {
+                    const index = orderedMergeFiles.indexOf(file.nome);
+                    const canReorder = index !== -1;
+                    return <li
+                      key={file.nome}
+                      draggable={canReorder}
+                      onDragStart={canReorder ? event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', file.nome); setDraggedPdf(file.nome); } : undefined}
+                      onDragOver={canReorder ? event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; } : undefined}
+                      onDrop={canReorder ? event => { event.preventDefault(); dropPdfOn(file.nome); } : undefined}
+                      onDragEnd={canReorder ? () => setDraggedPdf(null) : undefined}
+                      className={`${canReorder ? 'is-orderable ' : ''}${draggedPdf === file.nome ? 'is-dragged' : ''}`}
+                    >
+                      <span className="pdf-merge-grip" aria-hidden="true">{canReorder ? '⠿' : ''}</span>
+                      <span className="pdf-merge-number">{canReorder ? `${index + 1}.` : '—'}</span>
+                      <span className="pdf-merge-entry">
+                        <strong className="pdf-friendly-name">{friendlyPdfName(file.nome)}</strong>
+                        <span className="pdf-merge-filename">{file.nome}</span>
+                        <small>{file.valido ? `${(file.tamanho / 1024).toFixed(1)} KB` : 'PDF inválido'}</small>
+                      </span>
+                      <span className="pdf-file-actions">
+                        {canReorder && <span className="pdf-merge-move">
+                          <button type="button" aria-label={`Mover ${file.nome} para cima`} disabled={index === 0} onClick={() => setMergeOrder(movePdfInOrder(orderedMergeFiles, file.nome, index - 1))}>↑</button>
+                          <button type="button" aria-label={`Mover ${file.nome} para baixo`} disabled={index === orderedMergeFiles.length - 1} onClick={() => setMergeOrder(movePdfInOrder(orderedMergeFiles, file.nome, index + 1))}>↓</button>
+                        </span>}
+                        {file.valido && <button
+                          className={`pdf-file-action-button${pdfPreview?.consultationId === currentSession.id && pdfPreview.filename === file.nome ? ' is-selected' : ''}`}
+                          type="button"
+                          aria-label={`Visualizar ${file.nome}`}
+                          aria-pressed={pdfPreview?.consultationId === currentSession.id && pdfPreview.filename === file.nome}
+                          disabled={Boolean(pdfPreviewLoading)}
+                          onClick={() => void previewSessionPdf(currentSession.id, file.nome)}
+                        >
+                          Visualizar
+                        </button>}
+                        <button
+                          className="pdf-file-action-button pdf-delete-button"
+                          type="button"
+                          aria-label={`Excluir ${file.nome}`}
+                          aria-expanded={confirmDeleteFilename === file.nome}
+                          onClick={() => setConfirmDeleteFilename(current =>
+                            current === file.nome ? '' : file.nome,
+                          )}
+                        >
+                          Excluir
+                        </button>
+                        {file.valido && <button
+                          className="pdf-file-action-button"
+                          type="button"
+                          aria-label={`Baixar ${file.nome}`}
+                          disabled={pdfDownloadLoading === file.nome}
+                          onClick={() => void downloadSessionPdf(currentSession.id, file.nome)}
+                        >
+                          {pdfDownloadLoading === file.nome ? 'Baixando…' : 'Baixar'}
+                        </button>}
+                        {confirmDeleteFilename === file.nome && (
+                          <span className="pdf-delete-confirmation" role="group" aria-label={`Confirmar exclusão de ${file.nome}`}>
+                            <span>Excluir este PDF?</span>
+                            <button
+                              className="pdf-delete-confirm"
+                              type="button"
+                              disabled={Boolean(busySite)}
+                              onClick={() => void deleteSessionPdf(currentSession.id, file.nome)}
+                            >
+                              Confirmar
+                            </button>
+                            <button
+                              className="pdf-delete-cancel"
+                              type="button"
+                              onClick={() => setConfirmDeleteFilename('')}
+                            >
+                              Cancelar
+                            </button>
+                          </span>
+                        )}
+                      </span>
+                    </li>;
+                  })}</ol>
+                  : <p className="session-files-empty">Ainda não há PDFs nesta consulta.</p>}
+                <div className="session-download-actions">
+                  <button className="primary small-button pdf-merge-button" type="button" disabled={orderedMergeFiles.length < 2 || merging} onClick={() => void mergeSessionPdfs()}>
+                    {merging ? 'Unindo PDFs…' : 'Unir e baixar PDF único'}
+                  </button>
+                  <button className="small-button session-zip-button" type="button" disabled={!currentSession.arquivos_pdf.some(file => file.valido)} onClick={() => void downloadConsultationZip(currentSession.id)}>Baixar ZIP para este computador</button>
+                </div>
+              </div>
             </>}
           </section>
+          {currentSession && (
+            <details
+              className="pdf-preview-panel"
+              open={pdfViewerOpen}
+              onToggle={event => setPdfViewerOpen(event.currentTarget.open)}
+            >
+              <summary id="pdf-preview-title">Visualizador de PDF</summary>
+              {pdfPreviewLoading && <p className="pdf-viewer-status" role="status">Abrindo {pdfPreviewLoading}…</p>}
+              {pdfPreviewError && <p className="pdf-viewer-error" role="alert">{pdfPreviewError}</p>}
+              {pdfPreview?.consultationId === currentSession.id ? (
+                <iframe
+                  className="pdf-viewer-frame"
+                  src={pdfPreview.url}
+                  title={`Visualização de ${pdfPreview.filename}`}
+                />
+              ) : !pdfPreviewLoading && !pdfPreviewError && (
+                <p className="pdf-viewer-placeholder">Selecione “Visualizar” em um PDF para abri-lo neste painel.</p>
+              )}
+            </details>
+          )}
         </aside>
+        {activeWorkspaceTab === 'consultation' && (
+          <section className="panel history-panel" aria-labelledby="recent-title">
+            <div className="panel-head"><h2 id="recent-title">Histórico de consultas</h2><span>Últimas 25</span></div>
+            <div className="recent-list">
+              {!consultations.length && <div className="recent-empty">Nenhuma consulta iniciada ainda.</div>}
+              {consultations.map(consultation => (
+                <article className="recent-item" key={consultation.id}>
+                  <div className="recent-top">
+                    <div>
+                      <div className="recent-doc">{consultation.documento_tipo} · {consultation.documento_mascarado}{consultation.nome ? ` · ${consultation.nome}` : ''}</div>
+                      <div className="recent-time">{new Date(consultation.iniciado_em).toLocaleString('pt-BR')} · {consultation.status}</div>
+                    </div>
+                    {consultation.arquivos_pdf.some(file => file.valido) && <button className="text-button" type="button" onClick={() => void downloadConsultationZip(consultation.id)}>Baixar ZIP</button>}
+                  </div>
+                  {consultation.sites.map(site => {
+                    const manualSimpleFallback = site.codigo === 'simples_nacional' && site.status === 'erro';
+                    const simplePortal = manualSimpleFallback ? sites.find(item => item.codigo === site.codigo) : undefined;
+                    return <div className="recent-site" key={site.codigo}>
+                      <span>{sites.find(item => item.codigo === site.codigo)?.nome || site.codigo}</span>
+                      <span className={`site-state state-${site.status}`}>{site.status}</span>
+                      {site.resultado?.detalhe && <span className="recent-time">{site.resultado.detalhe}</span>}
+                      {site.resultado?.pdf_sha256 && <span className="recent-time">SHA-256: {site.resultado.pdf_sha256}</span>}
+                      {site.resultado?.erro && <span className="site-error">{site.resultado.erro}</span>}
+                      {simplePortal && <button className="text-button" type="button" onClick={() => void continueSimpleManually(consultation.id, simplePortal)}>Continuar manualmente nesta sessão</button>}
+                    </div>;
+                  })}
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
       </main>
-      <SelectionActionBar
-        selectedCount={selectedSites.length}
-        disabled={Boolean(busySite)}
-        onClear={() => setSelectedSites([])}
-        onConsult={() => void consultSelectedSites()}
-      />
+      {activeWorkspaceTab === 'consultation' && (
+        <SelectionActionBar
+          selectedCount={selectedSites.length}
+          disabled={Boolean(busySite)}
+          onClear={() => setSelectedSites([])}
+          onConsult={() => void consultSelectedSites()}
+        />
+      )}
       <footer className="footer">SIGi Certidões · o CPF/CNPJ completo não é persistido no banco; arquivos e histórico são separados por espaço de trabalho.</footer>
       {captcha && <div className="modal-backdrop"><form className="captcha-modal" role="dialog" aria-modal="true" aria-labelledby="captcha-title" onSubmit={event => void resolveCaptcha(event)}><h2 id="captcha-title">{captcha.tipo === 'token' ? 'Autenticação necessária' : 'CAPTCHA necessário'} · {captcha.site_codigo}{captchaPrompts.length > 1 ? ` · ${captchaPrompts.length} pendentes` : ''}</h2><p>{captcha.mensagem || (captcha.tipo === 'token' ? 'Autentique com seu certificado digital/token na aba do SICAF e navegue até a certidão oficial que deseja imprimir. Confirme aqui quando a página da certidão estiver pronta.' : 'Resolva o desafio diretamente na aba oficial do portal aberta no navegador. Depois volte aqui e confirme. Não copie, envie ou automatize respostas/tokens do CAPTCHA.')}</p><div className="modal-actions"><button className="primary" type="submit">{captcha.tipo === 'token' ? 'Certidão pronta' : captcha.site_codigo === 'cndt' ? 'Já emiti no portal' : 'Já resolvi'}</button></div></form></div>}
     </>

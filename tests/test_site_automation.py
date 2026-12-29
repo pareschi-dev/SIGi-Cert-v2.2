@@ -1,8 +1,9 @@
 import base64
 import json
+import threading
+import time
 from types import SimpleNamespace
 from pathlib import Path
-import threading
 
 import pytest
 
@@ -21,11 +22,10 @@ from certhub.site_automation import (
     _run_simples_nacional_macro,
     _run_tcu_macro,
     _download_from_click,
+    _connect_with_cdp_fallback,
     _visible_locator,
-    _visible_browser_slot_kind,
-    _acquire_visible_browser_slot,
-    _release_visible_browser_slot,
-    _reuse_visible_page,
+    _visible_tab_lock,
+    _new_visible_page,
     _wait_for_receita_state,
     _wait_for_visible_locator,
     _dismiss_cookie_consent,
@@ -37,11 +37,19 @@ from certhub.site_automation import (
 )
 
 
+@pytest.fixture(autouse=True)
+def cdp_endpoint_available(monkeypatch):
+    monkeypatch.setattr("certhub.site_automation._is_cdp_available", lambda _url: True)
+
+
 class FakeDownload:
     suggested_filename = "certidao.pdf"
 
+    def __init__(self, content=b"%PDF-1.4\n%valid test fixture\n"):
+        self.content = content
+
     def save_as(self, path):
-        path.write_bytes(b"%PDF-1.4\n%valid test fixture\n")
+        path.write_bytes(self.content)
 
 
 class FakeResponse:
@@ -103,7 +111,12 @@ class FakeLocator:
         self.page.filled[self.selector] = value
 
     def input_value(self):
-        return self.page.values.get(self.selector, "")
+        return self.page.values.get(self.selector, self.page.filled.get(self.selector, ""))
+
+    def get_attribute(self, name):
+        if name == "type" and self.selector in self.page.flow.get("birth_date", []):
+            return self.page.flow.get("fake_birth_date_input_type", "text")
+        return None
 
     def evaluate(self, _script):
         return self.page.values.get(self.selector, "")
@@ -115,6 +128,8 @@ class FakeLocator:
         self.page.values[self.selector] = "checked"
 
     def inner_text(self):
+        if self.selector == "body" and hasattr(self.page, "body_text"):
+            return self.page.body_text
         if self.page.flow.get("fake_query_error") and self.selector in self.page.flow.get("query_error", []):
             return self.page.flow.get(
                 "fake_query_error_message",
@@ -135,6 +150,18 @@ class FakeLocator:
             raise PlaywrightTimeoutError("simulated click timeout before dispatch")
         self.page.clicked.append(self.selector)
         flow = self.page.flow
+        type_inputs = flow.get("document_type_input", [])
+        if type_inputs and self.selector == type_inputs[0]:
+            self.page.visible_selectors.update(
+                ["role=option[name='CNPJ']", "role=option[name='CPF']"]
+            )
+        elif type_inputs and self.selector in {
+            "role=option[name='CNPJ']",
+            "role=option[name='CPF']",
+        }:
+            selected_type = self.selector.removeprefix("role=option[name='").removesuffix("']")
+            self.page.values[type_inputs[0]] = selected_type
+            self.page.visible_selectors.discard(self.selector)
         if flow.get("more_info") and self.selector == flow["more_info"][0]:
             self.page.more_info_loading_waits = 0
             if flow.get("more_info_loading"):
@@ -212,9 +239,16 @@ class FakeLocator:
         if flow.get("certificate_link") and self.selector == flow["certificate_link"][0]:
             self.page.visible_selectors.add(flow["visualize"][0])
         if flow.get("certificate_link") and self.selector == flow["visualize"][0]:
-            self.page.visible_selectors.add(flow["print"][0])
+            assert self.page.print_overridden
+            self.page.visualize_clicked = True
+            if flow.get("fake_legacy_print_button"):
+                self.page.visible_selectors.add(flow["print"][0])
         if flow.get("submit") and self.selector in flow["submit"]:
             self.page.submit_clicks += 1
+            if flow.get("download_on_submit") and self.page.download_callback:
+                self.page.download_callback(FakeDownload())
+            if flow.get("result_url"):
+                self.page.url = f"https://portal.test{flow['result_url']}"
             token_error_attempts = flow.get("fake_token_error_attempts")
             if token_error_attempts is not None:
                 if self.page.submit_clicks <= token_error_attempts:
@@ -235,11 +269,24 @@ class FakeLocator:
             if flow.get("fake_hcaptcha_after_submit"):
                 self.page.delayed_selector = flow["captcha_hcaptcha"][0]
             if flow.get("result_url"):
-                self.page.url = f"https://portal.test{flow['result_url']}"
+                if not flow.get("fake_popup_on_submit"):
+                    self.page.url = f"https://portal.test{flow['result_url']}"
                 if flow.get("certificate_button"):
                     self.page.visible_selectors.add(flow["certificate_button"][0])
             if flow.get("generate_pdf"):
                 self.page.visible_selectors.add(flow["generate_pdf"][0])
+            if flow.get("fake_popup_on_submit"):
+                popup = FakePage(flow)
+                popup.url = flow.get(
+                    "fake_popup_url",
+                    f"https://portal.test{flow.get('result_url', '/certidao.php')}",
+                )
+                popup.body_text = flow.get("fake_popup_body_text", "")
+                self.page.popup_page = popup
+                if self.page.popup_callback:
+                    self.page.popup_callback(popup)
+                if flow.get("fake_invalid_download") and self.page.download_callback:
+                    self.page.download_callback(FakeDownload(b"<html>not a PDF download</html>"))
         if flow.get("submit") and self.selector == flow["submit"][0] and flow.get("url_on_submit"):
             self.page.url = flow["url_on_submit"].pop(0)
             if "/resultado" in self.page.url and flow.get("latest_second_copy"):
@@ -249,7 +296,10 @@ class FakeLocator:
 class FakePage:
     def __init__(self, flow):
         self.flow = flow
-        self.url = "https://portal.test/"
+        self.url = flow.get("url", "https://portal.test/")
+        if "fake_page_body_text" in flow:
+            self.body_text = flow["fake_page_body_text"]
+        self.window_name = ""
         action_selectors = flow.get("entry") or flow.get("search") or flow.get("emit") or flow.get("submit") or []
         self.visible_selectors = set()
         self.hidden_selectors = set()
@@ -267,12 +317,24 @@ class FakePage:
             self.visible_selectors.add(flow["uf"][0])
         if flow.get("document_type"):
             self.visible_selectors.add(flow["document_type"][0])
+        if flow.get("document_type_input"):
+            self.visible_selectors.add(flow["document_type_input"][0])
+        if flow.get("fake_labelled_inscription_selector"):
+            self.visible_selectors.add(flow["fake_labelled_inscription_selector"])
+        if flow.get("person_type"):
+            self.visible_selectors.update(
+                selector
+                for selectors in flow["person_type"].values()
+                for selector in selectors
+            )
         self.filled = {}
         self.values = {}
         if flow.get("uf"):
             self.values[flow["uf"][0]] = ""
         if flow.get("document_type"):
             self.values[flow["document_type"][0]] = "CPF"
+        if flow.get("document_type_input"):
+            self.values[flow["document_type_input"][0]] = flow.get("fake_document_type", "CNPJ")
         self.clicked = []
         self.documents_at_consult = []
         self.consult_clicks = 0
@@ -282,6 +344,8 @@ class FakePage:
         self.delayed_selector = None
         self.waits = 0
         self.wait_durations = []
+        self.pdf_calls = 0
+        self.popup_page = None
 
     def goto(self, url, **kwargs):
         self.url = url
@@ -299,23 +363,41 @@ class FakePage:
     def locator(self, selector):
         return FakeLocator(self, selector)
 
+    def get_by_label(self, _label):
+        return FakeLocator(
+            self,
+            self.flow.get("fake_labelled_inscription_selector", ""),
+        )
+
     def on(self, event, callback):
         callback._pw_impl_instance_ = self
         if event == "download":
             self.download_callback = callback
+        elif event == "popup":
+            self.popup_callback = callback
         else:
             self.response_callback = callback
 
     def remove_listener(self, event, callback):
+        if event == "download" and getattr(self, "download_callback", None) is callback:
+            self.download_callback = None
         if event == "response" and getattr(self, "response_callback", None) is callback:
             self.response_callback = None
+        if event == "popup" and getattr(self, "popup_callback", None) is callback:
+            self.popup_callback = None
 
     def expect_download(self, timeout):
+        self.download_expectations = getattr(self, "download_expectations", 0) + 1
         failures = self.flow.get("download_failures", 0)
         if failures:
             self.flow["download_failures"] = failures - 1
-            return FakeDownloadExpectation(FakeDownload(), fail=True)
-        return FakeDownloadExpectation(FakeDownload())
+            return FakeDownloadExpectation(
+                FakeDownload(self.flow.get("download_bytes", b"%PDF-1.4\n%valid test fixture\n")),
+                fail=True,
+            )
+        return FakeDownloadExpectation(
+            FakeDownload(self.flow.get("download_bytes", b"%PDF-1.4\n%valid test fixture\n"))
+        )
 
     def wait_for_function(self, script, timeout):
         if self.flow.get("search"):
@@ -339,11 +421,17 @@ class FakePage:
             self.visible_selectors.add(self.delayed_selector)
 
     def evaluate(self, script):
+        if script == "window.name":
+            return self.window_name
+        if script.startswith("window.name = "):
+            self.window_name = json.loads(script.removeprefix("window.name = "))
         self.print_overridden = "window.print" in script
 
     def pdf(self, path, **kwargs):
-        if self.flow.get("print"):
+        self.pdf_calls += 1
+        if self.flow.get("visualize"):
             assert self.print_overridden
+            assert self.visualize_clicked
         Path(path).write_bytes(b"%PDF-1.4\n%FGTS certificate fixture\n")
 
     def close(self):
@@ -358,6 +446,7 @@ class FakePage:
 
 class FakeBrowser:
     def __init__(self, flow):
+        self.flow = flow
         self.page = FakePage(flow)
         self.contexts = [self]
         self.pages = [self.page]
@@ -368,6 +457,8 @@ class FakeBrowser:
 
     def new_page(self):
         self.new_page_calls += 1
+        self.page = FakePage(self.flow)
+        self.pages.append(self.page)
         return self.page
 
     def close(self):
@@ -379,6 +470,7 @@ class FakePlaywrightManager:
         self.browser = FakeBrowser(flow)
         self.launch_calls = []
         self.cdp_urls = []
+        self.cdp_timeouts = []
         self.chromium = SimpleNamespace(
             launch=self._launch,
             connect_over_cdp=self._connect_over_cdp,
@@ -388,8 +480,9 @@ class FakePlaywrightManager:
         self.launch_calls.append(kwargs)
         return self.browser
 
-    def _connect_over_cdp(self, url):
+    def _connect_over_cdp(self, url, *, timeout=None):
         self.cdp_urls.append(url)
+        self.cdp_timeouts.append(timeout)
         return self.browser
 
     def __enter__(self):
@@ -399,39 +492,42 @@ class FakePlaywrightManager:
         return False
 
 
-def test_run_site_fills_submits_and_accepts_only_pdf_download(monkeypatch, tmp_path):
+def test_run_site_fills_cndt_document_and_captures_operator_download(monkeypatch, tmp_path):
     flow = SITE_FLOWS["cndt"]
     manager = FakePlaywrightManager(flow)
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
     statuses = []
     captcha_calls = []
 
-    def operator_submits_in_portal(*args):
-        captcha_calls.append(args)
-        return "concluido"
-
     def save_manual_cndt(*args):
         statuses.append(args)
-        if args[0] == "cndt" and args[1] == "rodando" and args[2]:
-            (tmp_path / output_pdf_name("cndt", "CNPJ")).write_bytes(b"%PDF-1.4\nmanual test\n")
+        if args[0] == "cndt" and args[1] == "aguardando_captcha":
+            manager.browser.page.download_callback(FakeDownload())
 
     result = run_site(
         "consultation-id",
         "cndt",
         "12345678000195",
         save_manual_cndt,
-        operator_submits_in_portal,
+        lambda *args: captcha_calls.append(args),
         tmp_path,
     )
 
     assert manager.browser.page.filled[flow["document"][0]] == "12.345.678/0001-95"
     assert manager.browser.page.url == flow["url"]
-    assert manager.browser.page.clicked == [flow["submit"][0]]
+    assert manager.browser.page.clicked == [flow["entry"][0]]
     assert result["pdf_path"].endswith(output_pdf_name("cndt", "CNPJ"))
     assert len(result["pdf_sha256"]) == 64
-    assert statuses[0:2] == [("cndt", "rodando", None), ("cndt", "aguardando_captcha", "Captcha apareceu na aba do TST. Resolva o CAPTCHA e clique em 'Emitir Certidão' para gerar o PDF.")]
-    assert statuses[-1][0:2] == ("cndt", "rodando")
-    assert "cndt.pdf" in statuses[-1][2]
+    assert statuses[0:2] == [
+        ("cndt", "rodando", None),
+        (
+            "cndt",
+            "aguardando_captcha",
+            "Documento preenchido. Resolva o CAPTCHA e clique em 'Emitir Certidão'; "
+            "o download oficial será salvo automaticamente nesta consulta.",
+        ),
+    ]
+    assert manager.browser.page.clicked == [flow["entry"][0]]
     assert captcha_calls == []
 
 
@@ -439,6 +535,7 @@ def test_fgts_enters_digits_and_prints_certificate_to_pdf(monkeypatch, tmp_path)
     flow = SITE_FLOWS["fgts"]
     manager = FakePlaywrightManager(flow)
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    monkeypatch.setattr("certhub.site_automation.get_env_var", lambda _name, default=None: default)
     captcha_calls = []
 
     result = run_site(
@@ -452,14 +549,14 @@ def test_fgts_enters_digits_and_prints_certificate_to_pdf(monkeypatch, tmp_path)
 
     page = manager.browser.page
     assert page.filled[flow["document"][0]] == "08037769000196"
-    assert page.values[flow["document_type"][0]] == "CNPJ"
+    assert page.values[flow["document_type_input"][0]] == "CNPJ"
     assert page.values[flow["uf"][0]] == ""
     assert page.clicked == [
         flow["submit"][0],
         flow["certificate_link"][0],
         flow["visualize"][0],
-        flow["print"][0],
     ]
+    assert page.print_overridden
     assert result["pdf_path"].endswith("fgts_crf.pdf")
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
     assert manager.launch_calls == []
@@ -467,8 +564,89 @@ def test_fgts_enters_digits_and_prints_certificate_to_pdf(monkeypatch, tmp_path)
     assert captcha_calls == []
 
 
-def test_fgts_selects_cnpj_when_native_dropdown_is_hidden(monkeypatch, tmp_path):
+def test_fgts_uses_the_redesigned_caixa_form_selectors(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["fgts"])
+    flow.update(
+        document_type=[],
+        document=["role=textbox[name='Inscrição']"],
+        submit=["role=button[name='Consultar']"],
+        certificate_link=["a:has-text('Obtenha o Certificado')"],
+        visualize=["button:has-text('Visualizar')"],
+    )
+    manager = FakePlaywrightManager(flow)
+    manager.browser.page.visible_selectors.add(
+        "role=combobox[name='Tipo de Inscrição Tipo de Inscrição']"
+    )
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    run_site(
+        "consultation-id",
+        "fgts",
+        "08.037.769/0001-96",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    page = manager.browser.page
+    assert page.url == "https://consulta-crf.caixa.gov.br/consulta-crf"
+    assert page.filled == {"role=textbox[name='Inscrição']": "08037769000196"}
+    assert page.clicked == [flow["submit"][0], flow["certificate_link"][0], flow["visualize"][0]]
+    assert page.pdf_calls == 1
+
+
+def test_fgts_selects_cpf_before_filling_the_document(monkeypatch, tmp_path):
     flow = SITE_FLOWS["fgts"]
+    manager = FakePlaywrightManager(flow)
+    page = manager.browser.page
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    monkeypatch.setattr("certhub.site_automation.get_env_var", lambda _name, default=None: default)
+
+    result = run_site(
+        "consultation-id",
+        "fgts",
+        "529.982.247-25",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert page.values[flow["document_type_input"][0]] == "CPF"
+    assert page.filled[flow["document"][0]] == "52998224725"
+    assert page.clicked[:2] == [
+        flow["document_type_input"][0],
+        "role=option[name='CPF']",
+    ]
+    assert result["pdf_path"].endswith("fgts_crf.pdf")
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_fgts_fills_the_input_labelled_inscricao_not_the_custom_type_input(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["fgts"])
+    flow.update(
+        document=[],
+        fake_labelled_inscription_selector="associated-label:Inscrição",
+    )
+    manager = FakePlaywrightManager(flow)
+    page = manager.browser.page
+    page.visible_selectors.add("input[type='text']")
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    run_site(
+        "consultation-id",
+        "fgts",
+        "08.037.769/0001-96",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert page.filled == {"associated-label:Inscrição": "08037769000196"}
+
+
+def test_fgts_selects_cnpj_when_native_dropdown_is_hidden(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["fgts"])
+    flow["document_type_input"] = []
     manager = FakePlaywrightManager(flow)
     page = manager.browser.page
     type_selector = flow["document_type"][0]
@@ -486,37 +664,31 @@ def test_fgts_selects_cnpj_when_native_dropdown_is_hidden(monkeypatch, tmp_path)
     assert page.filled[flow["document"][0]] == "12345678000195"
 
 
-def test_cndt_keeps_operator_submission_in_cdp_tab(monkeypatch, tmp_path):
+def test_cndt_reuses_its_fixed_cdp_tab_for_operator_download(monkeypatch, tmp_path):
     flow = SITE_FLOWS["cndt"]
     manager = FakePlaywrightManager(flow)
     page = manager.browser.page
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
     monkeypatch.setattr("certhub.site_automation.get_env_var", lambda _name, default=None: default)
 
-    def human_emits_certificate_in_portal(site, kind, image, selector):
-        assert site == "cndt"
-        assert kind == "imagem"
-        assert image is None
-        assert selector is None
-        return "concluido"
-
-    def save_cndt_pdf(site, status, detail):
-        if site == "cndt" and status == "rodando" and detail:
-            (tmp_path / output_pdf_name("cndt", "CNPJ")).write_bytes(b"%PDF-1.4\nmanual test\n")
+    def save_cndt_pdf(site, status, _detail):
+        if site == "cndt" and status == "aguardando_captcha":
+            page.download_callback(FakeDownload())
 
     run_site(
         "consultation-id",
         "cndt",
         "12345678000195",
         save_cndt_pdf,
-        human_emits_certificate_in_portal,
+        lambda *_args: None,
         tmp_path,
     )
 
     assert manager.launch_calls == []
     assert manager.cdp_urls == ["http://127.0.0.1:9222"]
     assert page.url == flow["url"]
-    assert page.clicked == [flow["submit"][0]]
+    assert page.clicked == [flow["entry"][0]]
+    assert manager.browser.new_page_calls == 0
     assert page.is_closed() is False
     assert not hasattr(manager.browser, "closed")
 
@@ -528,16 +700,13 @@ def test_cndt_download_listener_uses_assignable_callback_and_saves_manual_pdf(mo
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
     monkeypatch.setattr("certhub.site_automation.get_env_var", lambda _name, default=None: default)
 
-    def operator_emits_and_confirms(*_args):
-        return "concluido"
-
-    def save_cndt_pdf(_site, status, detail):
-        if status == "rodando" and detail:
-            (tmp_path / output_pdf_name("cndt", "CNPJ")).write_bytes(b"%PDF-1.4\nmanual test\n")
+    def capture_download(_site, status, _detail):
+        if status == "aguardando_captcha":
+            page.download_callback(FakeDownload())
 
     result = run_site(
         "consultation-id", "cndt", "12345678000195",
-        save_cndt_pdf, operator_emits_and_confirms, tmp_path,
+        capture_download, lambda *_args: None, tmp_path,
     )
 
     assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
@@ -553,29 +722,36 @@ def test_cdp_url_is_loaded_from_project_environment(monkeypatch, tmp_path):
         lambda name, default=None: "http://127.0.0.1:9333" if name == "CERTHUB_CDP_URL" else default,
     )
 
+    def capture_download(site, status, _detail):
+        if site == "cndt" and status == "aguardando_captcha":
+            page.download_callback(FakeDownload())
+
     run_site(
         "consultation-id",
         "cndt",
         "12345678000195",
-        lambda *args: (tmp_path / output_pdf_name("cndt", "CNPJ")).write_bytes(b"%PDF-1.4\nmanual\n") if args[1] == "rodando" and args[2] else None,
-        lambda *_args: "concluido",
+        capture_download,
+        lambda *_args: None,
         tmp_path,
     )
 
     assert manager.cdp_urls == ["http://127.0.0.1:9333"]
+    assert manager.cdp_timeouts == [20_000]
 
 
 def test_cdp_connection_refusal_has_actionable_operator_guidance(monkeypatch, tmp_path):
     flow = SITE_FLOWS["cndt"]
     manager = FakePlaywrightManager(flow)
 
-    def refuse_connection(_url):
+    def refuse_connection(_url, **_kwargs):
         raise OSError("connect ECONNREFUSED 127.0.0.1:9222")
 
     manager.chromium.connect_over_cdp = refuse_connection
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    monkeypatch.setattr("certhub.site_automation._is_cdp_available", lambda _url: True)
+    monkeypatch.setattr("certhub.site_automation._start_visible_browser_for_cdp", lambda _url: False)
 
-    with pytest.raises(SiteAutomationError, match="--remote-debugging-port=9222"):
+    with pytest.raises(SiteAutomationError, match="O navegador não estava acessível via CDP"):
         run_site(
             "consultation-id",
             "cndt",
@@ -591,7 +767,7 @@ def test_visible_browser_is_started_automatically_when_cdp_is_unavailable(monkey
     manager = FakePlaywrightManager(flow)
     attempts = {"connect": 0}
 
-    def connect_then_retry(url):
+    def connect_then_retry(url, **_kwargs):
         manager.cdp_urls.append(url)
         attempts["connect"] += 1
         if attempts["connect"] == 1:
@@ -601,6 +777,10 @@ def test_visible_browser_is_started_automatically_when_cdp_is_unavailable(monkey
     manager.chromium.connect_over_cdp = connect_then_retry
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
     monkeypatch.setattr("certhub.site_automation._start_visible_browser_for_cdp", lambda url: True)
+    monkeypatch.setattr(
+        "certhub.site_automation.get_env_var",
+        lambda name, default=None: "true" if name == "CERTHUB_AUTO_START_BROWSER" else default,
+    )
 
     run_site(
         "consultation-id",
@@ -615,19 +795,127 @@ def test_visible_browser_is_started_automatically_when_cdp_is_unavailable(monkey
     assert manager.cdp_urls == ["http://127.0.0.1:9222", "http://127.0.0.1:9222"]
 
 
-def test_cdp_connection_refusal_does_not_launch_another_browser(monkeypatch, tmp_path):
+def test_missing_cdp_endpoint_starts_browser_before_playwright_connects(monkeypatch):
+    events = []
+    playwright = SimpleNamespace(
+        chromium=SimpleNamespace(
+            connect_over_cdp=lambda url, *, timeout: events.append(("connect", url, timeout)) or object()
+        )
+    )
+    monkeypatch.setattr("certhub.site_automation._is_cdp_available", lambda _url: False)
+    monkeypatch.setattr(
+        "certhub.site_automation._start_visible_browser_for_cdp",
+        lambda url: events.append(("start", url)) or True,
+    )
+    _connect_with_cdp_fallback(playwright, "http://127.0.0.1:9223")
+
+    assert events == [
+        ("start", "http://127.0.0.1:9223"),
+        ("connect", "http://127.0.0.1:9223", 20_000),
+    ]
+
+
+def test_visible_browser_autostart_is_enabled_by_default(monkeypatch, tmp_path):
+    availability = iter((False, True))
+    launch_commands = []
+    profile_names = []
+    profile_dir = tmp_path / "browser-profile"
+    monkeypatch.setattr(
+        "certhub.site_automation._is_cdp_available",
+        lambda _url: next(availability),
+    )
+    monkeypatch.setattr(
+        "certhub.site_automation.get_env_var",
+        lambda _name, default=None: default,
+    )
+    monkeypatch.setattr(
+        "certhub.site_automation._candidate_browser_paths",
+        lambda: [r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"],
+    )
+    monkeypatch.setattr(
+        "certhub.site_automation.resolve_project_path",
+        lambda path: profile_names.append(path) or profile_dir,
+    )
+    monkeypatch.setattr(
+        "certhub.site_automation.subprocess.Popen",
+        lambda command, **_kwargs: launch_commands.append(command),
+    )
+    monkeypatch.setattr("certhub.site_automation.time.sleep", lambda _seconds: None)
+
+    from certhub.site_automation import _start_visible_browser_for_cdp
+
+    assert _start_visible_browser_for_cdp("http://127.0.0.1:9333") is True
+    assert len(launch_commands) == 1
+    command = launch_commands[0]
+    assert "--remote-debugging-port=9333" in command
+    assert "--remote-debugging-address=127.0.0.1" in command
+    assert "--remote-allow-origins=*" in command
+    assert profile_names == ["data/browser-profiles/sigi-visible-msedge-9333-isolated"]
+    assert f"--user-data-dir={profile_dir}" in command
+    assert profile_dir.is_dir()
+
+
+def test_visible_browser_autostart_can_be_disabled_explicitly(monkeypatch):
+    monkeypatch.setattr("certhub.site_automation._is_cdp_available", lambda _url: False)
+    monkeypatch.setattr(
+        "certhub.site_automation.get_env_var",
+        lambda name, default=None: "false" if name == "CERTHUB_AUTO_START_BROWSER" else default,
+    )
+    monkeypatch.setattr(
+        "certhub.site_automation._candidate_browser_paths",
+        lambda: pytest.fail("The browser must not be launched when explicitly disabled."),
+    )
+
+    from certhub.site_automation import _start_visible_browser_for_cdp
+
+    assert _start_visible_browser_for_cdp("http://127.0.0.1:9222") is False
+
+
+def test_cdp_connection_handshakes_are_serialized():
+    state_lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    def connect(_url, *, timeout):
+        assert timeout == 20_000
+        with state_lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.03)
+        with state_lock:
+            state["active"] -= 1
+        return object()
+
+    playwright = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect))
+    threads = [
+        threading.Thread(
+            target=_connect_with_cdp_fallback,
+            args=(playwright, "http://127.0.0.1:9222"),
+        )
+        for _ in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert state["max_active"] == 1
+
+
+def test_cdp_connection_refusal_reports_when_browser_autostart_fails(monkeypatch, tmp_path):
     flow = SITE_FLOWS["cndt"]
     manager = FakePlaywrightManager(flow)
 
-    def refuse_connection(url):
+    def refuse_connection(url, **_kwargs):
         manager.cdp_urls.append(url)
         raise OSError("connect ECONNREFUSED 127.0.0.1:9222")
 
     manager.chromium.connect_over_cdp = refuse_connection
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    monkeypatch.setattr("certhub.site_automation._is_cdp_available", lambda _url: True)
     monkeypatch.setattr("certhub.site_automation._start_visible_browser_for_cdp", lambda url: False)
 
-    with pytest.raises(SiteAutomationError, match="não abrirá outra janela"):
+    with pytest.raises(SiteAutomationError, match="O navegador não estava acessível via CDP"):
         run_site(
             "consultation-id", "cndt", "12345678000195",
             lambda *args: None, lambda *args: None, tmp_path,
@@ -636,7 +924,34 @@ def test_cdp_connection_refusal_does_not_launch_another_browser(monkeypatch, tmp
     assert manager.cdp_urls == ["http://127.0.0.1:9222"]
 
 
-def test_cnpj_captcha_flow_opens_a_dedicated_tab_instead_of_reusing_blank(monkeypatch, tmp_path):
+def test_cdp_timeout_fails_quickly_without_marking_portal_running(monkeypatch, tmp_path):
+    manager = FakePlaywrightManager(SITE_FLOWS["cndt"])
+    connection_timeouts = []
+
+    def timeout_connection(url, *, timeout):
+        manager.cdp_urls.append(url)
+        connection_timeouts.append(timeout)
+        raise TimeoutError(f"Timeout {timeout}ms exceeded")
+
+    manager.chromium.connect_over_cdp = timeout_connection
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+    statuses = []
+
+    with pytest.raises(SiteAutomationError, match="excedeu 20 segundos"):
+        run_site(
+            "consultation-id",
+            "cndt",
+            "12345678000195",
+            lambda *args: statuses.append(args),
+            lambda *_args: None,
+            tmp_path,
+        )
+
+    assert connection_timeouts == [20_000]
+    assert not any(status[1] == "rodando" for status in statuses)
+
+
+def test_cnpj_captcha_flow_keeps_its_dedicated_tab_for_reuse(monkeypatch, tmp_path):
     flow = SITE_FLOWS["cndt"]
     manager = FakePlaywrightManager(flow)
     page = manager.browser.page
@@ -644,17 +959,18 @@ def test_cnpj_captcha_flow_opens_a_dedicated_tab_instead_of_reusing_blank(monkey
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
     monkeypatch.setattr("certhub.site_automation.get_env_var", lambda _name, default=None: default)
 
-    def operator_downloads(*_args):
-        return "concluido"
+    def report_status(*args):
+        if args[1] == "aguardando_captcha":
+            page.download_callback(FakeDownload())
 
     run_site(
         "consultation-id", "cndt", "12345678000195",
-        lambda *args: (tmp_path / output_pdf_name("cndt", "CNPJ")).write_bytes(b"%PDF-1.4\nmanual\n") if args[1] == "rodando" and args[2] else None,
-        operator_downloads, tmp_path,
+        report_status, lambda *_args: None, tmp_path,
     )
 
     assert manager.browser.new_page_calls == 1
-    assert page.is_closed() is False
+    assert manager.browser.page.is_closed() is False
+    assert (tmp_path / output_pdf_name("cndt", "CNPJ")).read_bytes().startswith(b"%PDF-")
 
 
 def test_visible_locator_skips_hidden_first_match():
@@ -678,57 +994,47 @@ def test_visible_locator_skips_hidden_first_match():
     assert _visible_locator(page, ["input#document"]) is candidates[1]
 
 
-def test_only_the_three_cnpj_captcha_sites_get_parallel_visible_slots():
-    assert _visible_browser_slot_kind("cndt", "12.345.678/0001-95") == "parallel-cnpj-captcha"
-    assert _visible_browser_slot_kind("ceis_cgu", "12345678000195") == "parallel-cnpj-captcha"
-    assert _visible_browser_slot_kind("cartao_cnpj", "12345678000195") == "parallel-cnpj-captcha"
-    assert _visible_browser_slot_kind("cndt", "52998224725") == "exclusive"
-    assert _visible_browser_slot_kind("fgts", "12345678000195") == "exclusive"
-    assert _visible_browser_slot_kind("simples_nacional", "12345678000195") == "exclusive"
-
-
-def test_cnpj_captcha_tabs_can_be_prepared_together_but_other_visible_flows_wait():
-    parallel_slots = 3
-    for _ in range(parallel_slots):
-        _acquire_visible_browser_slot("parallel-cnpj-captcha")
-
-    exclusive_acquired = threading.Event()
-
-    def wait_for_exclusive_slot():
-        _acquire_visible_browser_slot("exclusive")
-        exclusive_acquired.set()
-        _release_visible_browser_slot("exclusive")
-
-    worker = threading.Thread(target=wait_for_exclusive_slot)
-    worker.start()
-    assert not exclusive_acquired.wait(timeout=0.05)
-
-    for _ in range(parallel_slots):
-        _release_visible_browser_slot("parallel-cnpj-captcha")
-    assert exclusive_acquired.wait(timeout=2)
-    worker.join(timeout=2)
-    assert not worker.is_alive()
-
-
-def test_cnpj_captcha_flow_always_uses_a_new_visible_tab():
-    flow = SITE_FLOWS["cndt"]
-    existing_page = FakePage(flow)
-    created_page = FakePage(flow)
-
+def test_visible_portal_reuses_one_fixed_tab_per_site():
     class Context:
-        pages = [existing_page]
-        new_page_calls = 0
+        def __init__(self):
+            self.pages = []
+            self.new_page_calls = 0
 
         def new_page(self):
             self.new_page_calls += 1
-            return created_page
+            page = FakePage(SITE_FLOWS["cndt"])
+            self.pages.append(page)
+            return page
 
     context = Context()
+    cndt_page = _new_visible_page(context, "cndt", SITE_FLOWS["cndt"])
 
-    page = _reuse_visible_page(context, flow, force_new=True)
+    assert _new_visible_page(context, "cndt", SITE_FLOWS["cndt"]) is cndt_page
+    tcu_page = _new_visible_page(context, "tcu_inidoneos", SITE_FLOWS["tcu_inidoneos"])
 
-    assert page is created_page
-    assert context.new_page_calls == 1
+    assert tcu_page is not cndt_page
+    assert context.new_page_calls == 2
+    assert cndt_page.window_name == "sigi-certidoes:cndt"
+    assert tcu_page.window_name == "sigi-certidoes:tcu_inidoneos"
+
+
+def test_visible_portal_adopts_an_existing_unmarked_tab_for_that_portal():
+    existing_page = FakePage(SITE_FLOWS["cndt"])
+    existing_page.url = SITE_FLOWS["cndt"]["url"]
+
+    class Context:
+        pages = [existing_page]
+
+        def new_page(self):
+            raise AssertionError("Should reuse the existing portal tab")
+
+    assert _new_visible_page(Context(), "cndt", SITE_FLOWS["cndt"]) is existing_page
+    assert existing_page.window_name == "sigi-certidoes:cndt"
+
+
+def test_visible_tab_lock_reuses_the_same_lock_for_each_site():
+    assert _visible_tab_lock("cndt") is _visible_tab_lock("cndt")
+    assert _visible_tab_lock("cndt") is not _visible_tab_lock("fgts")
 
 
 def test_portal_config_selectors_keep_code_fallbacks():
@@ -794,7 +1100,8 @@ def test_click_does_not_retry_when_the_page_advanced_after_timeout():
 
 
 def test_cnj_fills_document_and_clicks_negative_certificate(monkeypatch, tmp_path):
-    flow = SITE_FLOWS["inelegibilidade_cnj"]
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow.update(result_url="/certidao.php", download_failures=1)
     manager = FakePlaywrightManager(flow)
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
 
@@ -809,13 +1116,209 @@ def test_cnj_fills_document_and_clicks_negative_certificate(monkeypatch, tmp_pat
 
     page = manager.browser.page
     assert page.filled[flow["document"][0]] == "12.345.678/0001-95"
-    assert page.clicked == [flow["search"][0], flow["submit"][0]]
+    assert page.clicked == [
+        flow["person_type"]["CNPJ"][0],
+        flow["search"][0],
+        flow["submit"][0],
+    ]
     assert result["pdf_path"].endswith("cnj_improbidade.pdf")
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_cnj_selects_person_type_before_generating_cpf_certificate(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow["person_type"] = {"CPF": flow["person_type"]["CPF"]}
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "inelegibilidade_cnj": flow})
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    run_site(
+        "consultation-id",
+        "inelegibilidade_cnj",
+        "52998224725",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert manager.browser.page.clicked == [
+        flow["person_type"]["CPF"][0],
+        flow["search"][0],
+        flow["submit"][0],
+    ]
+
+
+def test_cnj_saves_pdf_downloaded_by_generate_certificate_button(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow.pop("result_url")
+    flow["download_on_submit"] = True
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "inelegibilidade_cnj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert manager.browser.page.clicked == [
+        flow["person_type"]["CNPJ"][0],
+        flow["search"][0],
+        flow["submit"][0],
+    ]
+    assert manager.browser.page.download_expectations == 1
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_visible_automation_macros_do_not_run_concurrently(monkeypatch, tmp_path):
+    state_lock = threading.Lock()
+    start_barrier = threading.Barrier(2)
+    state = {"active": 0, "max_active": 0}
+    thread_state = threading.local()
+    managers = {
+        "fgts": FakePlaywrightManager(SITE_FLOWS["fgts"]),
+        "inelegibilidade_cnj": FakePlaywrightManager(SITE_FLOWS["inelegibilidade_cnj"]),
+    }
+
+    def tracked_macro(_page, _flow, _document, target):
+        with state_lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.05)
+        target.write_bytes(b"%PDF-1.4\nserialized macro\n")
+        with state_lock:
+            state["active"] -= 1
+
+    monkeypatch.setattr(
+        "certhub.site_automation.sync_playwright",
+        lambda: thread_state.manager,
+    )
+    monkeypatch.setattr("certhub.site_automation._run_fgts_macro", tracked_macro)
+    monkeypatch.setattr("certhub.site_automation._run_cnj_macro", tracked_macro)
+    failures = []
+
+    def run(site_code):
+        thread_state.manager = managers[site_code]
+        start_barrier.wait()
+        try:
+            run_site(
+                "consultation-id",
+                site_code,
+                "12345678000195",
+                lambda *_args: None,
+                lambda *_args: None,
+                tmp_path,
+            )
+        except Exception as error:
+            failures.append(error)
+
+    threads = [
+        threading.Thread(target=run, args=(site_code,))
+        for site_code in ("fgts", "inelegibilidade_cnj")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert failures == []
+    assert state["max_active"] == 1
+
+
+def test_cnj_prints_official_popup_when_generate_button_download_is_not_pdf(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow.update(
+        fake_popup_on_submit=True,
+        fake_invalid_download=True,
+        download_bytes=b"<html>not a PDF download</html>",
+    )
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "inelegibilidade_cnj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    popup = manager.browser.page.popup_page
+    assert popup.url == "https://portal.test/certidao.php"
+    assert popup.pdf_calls == 1
+    assert manager.browser.page.pdf_calls == 0
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_cnj_prints_official_popup_without_relying_on_its_url(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow.update(
+        fake_popup_on_submit=True,
+        fake_invalid_download=True,
+        download_failures=1,
+        fake_popup_url="about:blank",
+        fake_popup_body_text=(
+            "Conselho Nacional de Justiça - Cadastro Nacional de Condenações Cíveis. "
+            "Certidão Negativa para o CNPJ 12.345.678/0001-95."
+        ),
+    )
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "inelegibilidade_cnj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    popup = manager.browser.page.popup_page
+    assert popup.pdf_calls == 1
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
+
+
+def test_cnj_prints_official_same_tab_result_with_a_different_route(monkeypatch, tmp_path):
+    flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
+    flow.update(
+        result_url="/certidao/imprimir",
+        download_failures=1,
+        fake_page_body_text=(
+            "Conselho Nacional de Justiça - Cadastro Nacional de Condenações Cíveis. "
+            "Certidão Negativa para o CNPJ 12.345.678/0001-95."
+        ),
+    )
+    manager = FakePlaywrightManager(flow)
+    monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
+
+    result = run_site(
+        "consultation-id",
+        "inelegibilidade_cnj",
+        "12345678000195",
+        lambda *args: None,
+        lambda *args: None,
+        tmp_path,
+    )
+
+    assert manager.browser.page.url.endswith("/certidao/imprimir")
+    assert manager.browser.page.pdf_calls == 1
+    assert Path(result["pdf_path"]).read_bytes().startswith(b"%PDF-")
 
 
 def test_cnj_refreshes_once_when_document_field_is_missing_before_submit(monkeypatch, tmp_path):
     flow = dict(SITE_FLOWS["inelegibilidade_cnj"])
-    flow.update(fake_document_missing_first_load=True, document_timeout_ms=1)
+    flow["result_url"] = "/certidao.php"
+    flow.update(
+        fake_document_missing_first_load=True,
+        document_timeout_ms=1,
+        download_failures=1,
+    )
     manager = FakePlaywrightManager(flow)
     monkeypatch.setattr("certhub.site_automation.SITE_FLOWS", {**SITE_FLOWS, "inelegibilidade_cnj": flow})
     monkeypatch.setattr("certhub.site_automation.sync_playwright", lambda: manager)
@@ -830,7 +1333,11 @@ def test_cnj_refreshes_once_when_document_field_is_missing_before_submit(monkeyp
     )
 
     assert manager.browser.page.goto_calls == 2
-    assert manager.browser.page.clicked == [flow["search"][0], flow["submit"][0]]
+    assert manager.browser.page.clicked == [
+        flow["person_type"]["CNPJ"][0],
+        flow["search"][0],
+        flow["submit"][0],
+    ]
     assert result["pdf_path"].endswith("cnj_improbidade.pdf")
 
 
@@ -1389,7 +1896,7 @@ def test_waits_for_dynamic_receita_cnpj_field():
     assert page.waits == 2
 
 
-def test_all_ten_catalog_flows_are_registered_with_the_required_modes():
+def test_all_eleven_catalog_flows_are_registered_with_the_required_modes():
     expected_modes = {
         "receita_inss_cnpj": "VISÍVEL",
         "receita_inss_cpf": "VISÍVEL",
@@ -1401,30 +1908,34 @@ def test_all_ten_catalog_flows_are_registered_with_the_required_modes():
         "tcu_inidoneos": "VISÍVEL",
         "simples_nacional": "VISÍVEL",
         "sicaf": "TOKEN",
+        "cadin": "TOKEN",
     }
 
     assert set(SITE_FLOWS) == set(expected_modes)
     assert {site: flow["execution_mode"] for site, flow in SITE_FLOWS.items()} == expected_modes
-    assert all(flow["implemented"] for flow in SITE_FLOWS.values())
+    assert all(flow["implemented"] for site, flow in SITE_FLOWS.items() if site != "cadin")
+    assert SITE_FLOWS["cadin"]["implemented"] is False
 
 
 def test_cnpj_certificate_files_carry_the_official_order_number():
     assert output_pdf_name("sicaf", "CNPJ") == "1_compras_gov.pdf"
-    assert output_pdf_name("receita_inss_cnpj", "CNPJ") == "2_receita_cnpj.pdf"
-    assert output_pdf_name("fgts", "CNPJ") == "3_fgts_crf.pdf"
-    assert output_pdf_name("cndt", "CNPJ") == "4_cndt.pdf"
-    assert output_pdf_name("inelegibilidade_cnj", "CNPJ") == "5_cnj_improbidade.pdf"
-    assert output_pdf_name("ceis_cgu", "CNPJ") == "6_cgu_certidoes.pdf"
-    assert output_pdf_name("cartao_cnpj", "CNPJ") == "7_receita_cnpj_comprovante.pdf"
-    assert output_pdf_name("tcu_inidoneos", "CNPJ") == "8_tcu_licitantes.pdf"
-    assert output_pdf_name("simples_nacional", "CNPJ") == "9_simples_nacional.pdf"
+    assert output_pdf_name("cadin", "CNPJ") == "2_cadin.pdf"
+    assert output_pdf_name("receita_inss_cnpj", "CNPJ") == "3_receita_cnpj.pdf"
+    assert output_pdf_name("fgts", "CNPJ") == "4_fgts_crf.pdf"
+    assert output_pdf_name("cndt", "CNPJ") == "5_cndt.pdf"
+    assert output_pdf_name("inelegibilidade_cnj", "CNPJ") == "6_cnj_improbidade.pdf"
+    assert output_pdf_name("ceis_cgu", "CNPJ") == "7_cgu_certidoes.pdf"
+    assert output_pdf_name("cartao_cnpj", "CNPJ") == "8_receita_cnpj_comprovante.pdf"
+    assert output_pdf_name("tcu_inidoneos", "CNPJ") == "9_tcu_licitantes.pdf"
+    assert output_pdf_name("simples_nacional", "CNPJ") == "10_simples_nacional.pdf"
     # Os IDs legados de portal continuam resolvendo para o mesmo número.
-    assert output_pdf_name("cnj_improbidade", "CNPJ") == "5_cnj_improbidade.pdf"
+    assert output_pdf_name("cnj_improbidade", "CNPJ") == "6_cnj_improbidade.pdf"
     assert output_pdf_name("compras_gov", "CNPJ") == "1_compras_gov.pdf"
     # A certidão de CPF não recebe prefixo, mesmo numa consulta de CNPJ.
     assert output_pdf_name("receita_inss_cpf", "CNPJ") == "receita_cpf.pdf"
     assert output_pdf_name("receita_inss_cpf", "CPF") == "receita_cpf.pdf"
     assert output_pdf_name("cndt", "CPF") == "cndt.pdf"
+    assert output_pdf_name("cadin", "CPF") == "cadin.pdf"
 
 
 def test_resolve_site_pdf_prefers_numbered_name_and_keeps_legacy_folders_working(tmp_path):
@@ -1444,6 +1955,7 @@ def test_every_portal_has_required_id_and_independent_output_filename(site_code)
     flow = SITE_FLOWS[site_code]
     expected_file_ids = {
         "sicaf": "compras_gov",
+        "cadin": "cadin",
         "receita_inss_cnpj": "receita_cnpj",
         "receita_inss_cpf": "receita_cpf",
         "fgts": "fgts_crf",
@@ -1471,21 +1983,31 @@ def _minimal_page(flow):
     return page
 
 
-def test_receita_cpf_fills_birth_date_and_downloads_second_copy(tmp_path):
-    flow = {
-        "document": ["input.cpf"],
-        "birth_date": ["input.birth-date"],
-        "submit": ["button.consultar"],
-        "latest_second_copy": ["button.second-copy"],
-        "url_on_submit": ["https://rf.test/#/cpf/consultar", "https://rf.test/#/cpf/consultar/resultado"],
-    }
+@pytest.mark.parametrize(
+    ("input_type", "expected_birth_date"),
+    [("text", "02/01/2000"), ("date", "2000-01-02")],
+)
+def test_receita_cpf_consults_existing_certificates_without_changing_period_dates(
+    tmp_path, input_type, expected_birth_date
+):
+    flow = dict(SITE_FLOWS["receita_inss_cpf"], fake_birth_date_input_type=input_type)
+    flow["url_on_submit"] = [
+        "https://rf.test/#/cpf/consultar",
+        "https://rf.test/#/cpf/consultar/resultado",
+    ]
     page = _minimal_page(flow)
     target = tmp_path / "receita_cpf.pdf"
 
     _run_receita_cpf_macro(page, flow, "52998224725", "2000-01-02", target)
 
-    assert page.filled["input.cpf"] == "529.982.247-25"
-    assert page.filled["input.birth-date"] == "02/01/2000"
+    assert page.filled[flow["document"][0]] == "529.982.247-25"
+    assert page.filled[flow["birth_date"][0]] == expected_birth_date
+    assert set(page.filled) == {flow["document"][0], flow["birth_date"][0]}
+    assert page.clicked == [
+        flow["submit"][0],
+        flow["submit"][0],
+        flow["latest_second_copy"][0],
+    ]
     assert target.read_bytes().startswith(b"%PDF-")
 
 
@@ -1497,29 +2019,27 @@ def test_cndt_captures_pdf_after_operator_submits_in_portal_tab(tmp_path):
     page = _minimal_page(flow)
     status_events = []
 
-    def human_submits_in_tab(*args):
-        return "concluido"
-
-    def save_cndt_pdf(_site, status, detail):
-        if status == "rodando" and detail:
-            (tmp_path / "cndt.pdf").write_bytes(b"%PDF-1.4\nmanual test\n")
+    def report_status(*args):
+        status_events.append(args)
+        if args[1] == "aguardando_captcha":
+            page.download_callback(FakeDownload())
 
     _run_cndt_macro(
         page,
         flow,
         "12345678000195",
         tmp_path / "cndt.pdf",
-        lambda *args: (status_events.append(args), save_cndt_pdf(*args)),
-        human_submits_in_tab,
+        report_status,
+        lambda *_args: None,
     )
 
     assert page.filled["#cpfCnpj"] == "12.345.678/0001-95"
-    assert page.clicked == [flow["submit"][0]]
+    assert page.clicked == []
     assert any(status[1] == "aguardando_captcha" for status in status_events)
     assert (tmp_path / "cndt.pdf").read_bytes().startswith(b"%PDF-")
 
 
-def test_cndt_waits_for_operator_to_solve_and_submit_after_clicking_emit(tmp_path):
+def test_cndt_waits_for_operator_to_solve_captcha_and_emit_certificate(tmp_path):
     flow = {
         "document": ["#cpfCnpj"], "submit": ["#botao-emitir"],
         "captcha_image": ["img[alt*='Captcha' i]"], "captcha_input": ["#captcha-resposta"],
@@ -1527,29 +2047,53 @@ def test_cndt_waits_for_operator_to_solve_and_submit_after_clicking_emit(tmp_pat
     page = _minimal_page(flow)
     statuses = []
 
-    def human_solves_and_submits(*_args):
-        return "concluido"
-
-    def save_cndt_pdf(_site, status, detail):
-        if status == "rodando" and detail:
-            (tmp_path / "cndt.pdf").write_bytes(b"%PDF-1.4\nmanual test\n")
+    def report_status(*args):
+        statuses.append(args)
+        if args[1] == "aguardando_captcha":
+            page.download_callback(FakeDownload())
 
     _run_cndt_macro(
         page, flow, "12345678000195", tmp_path / "cndt.pdf",
-        lambda *args: (statuses.append(args), save_cndt_pdf(*args)), human_solves_and_submits,
+        report_status, lambda *_args: None,
     )
 
     assert page.filled["#cpfCnpj"] == "12.345.678/0001-95"
-    assert page.clicked == [flow["submit"][0]]
+    assert page.clicked == []
     assert any(status[1] == "aguardando_captcha" for status in statuses)
     assert (tmp_path / "cndt.pdf").read_bytes().startswith(b"%PDF-")
+
+
+def test_cndt_does_not_accept_a_non_pdf_browser_download(tmp_path):
+    flow = {"document": ["#cpfCnpj"], "submit": ["#botao-emitir"]}
+    page = _minimal_page(flow)
+
+    def report_status(*args):
+        if args[1] == "aguardando_captcha":
+            page.download_callback(FakeDownload(b"<html>not a PDF</html>"))
+
+    with pytest.raises(SiteAutomationError, match="saída não é um PDF válido"):
+        _run_cndt_macro(
+            page,
+            flow,
+            "12345678000195",
+            tmp_path / "cndt.pdf",
+            report_status,
+            lambda *_args: None,
+        )
+
+    assert not (tmp_path / "cndt.pdf").exists()
 
 
 def test_cndt_uses_the_tst_cnpj_field_not_the_site_search_box():
     flow = SITE_FLOWS["cndt"]
 
     assert flow["url"] == "https://cndt-certidao.tst.jus.br/"
-    assert "entry" not in flow
+    assert flow["entry"] == [
+        "a[href*='gerarCertidao']",
+        "a:has-text('Emitir Certidão')",
+        "button:has-text('Emitir Certidão')",
+        "input[value='Emitir Certidão']",
+    ]
     assert flow["document"] == ["#cpfCnpj", "input[name='cpfCnpj']"]
     assert "input[type='text']" not in flow["document"]
     assert flow["captcha_input"][0] == "#captcha-resposta"
@@ -1637,8 +2181,29 @@ def test_download_click_saves_base64_pdf_from_official_json_response(tmp_path):
     assert page.response_callback is None
 
 
+def test_download_click_uses_pdf_response_when_downloaded_file_is_invalid(tmp_path):
+    pdf_bytes = b"%PDF-1.7\nOfficial TCU certificate fixture\n"
+    flow = {
+        "download_bytes": b"<!doctype html><title>Erro</title>",
+        "fake_response": FakeResponse(pdf_bytes, content_type="application/octet-stream"),
+    }
+    page = _minimal_page(flow)
+    target = tmp_path / "consulta" / "tcu_licitantes.pdf"
+
+    _download_from_click(page, FakeLocator(page, "button.baixar"), target, "TCU")
+
+    assert target.read_bytes() == pdf_bytes
+    assert page.response_callback is None
+
+
 def test_tcu_switches_document_type_and_downloads_result(tmp_path):
-    flow = {"document": ["input.doc"], "cpf_toggle": ["button.cpf"], "submit": ["button.emitir"], "download_button": ["button.baixar"]}
+    flow = {
+        "document": ["input.doc"],
+        "cpf_toggle": ["button.cpf"],
+        "submit": ["button.emitir"],
+        "result_notice": ["text=Certidão emitida com sucesso"],
+        "download_button": ["button[aria-label*='Baixar certidão em PDF' i]"],
+    }
     page = _minimal_page(flow)
 
     _run_tcu_macro(page, flow, "52998224725", "CPF", tmp_path / "tcu_licitantes.pdf")

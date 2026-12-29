@@ -40,6 +40,68 @@ def test_site_executor_limits_concurrency_to_three_portals():
     assert MAX_CONCURRENT_SITE_TASKS == 3
 
 
+def test_serves_sigi_favicon_from_frontend_build():
+    response = TestClient(app).get("/favicon.ico")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/vnd.microsoft.icon"
+    assert response.content[:4] == b"\x00\x00\x01\x00"
+
+
+def test_recover_interrupted_site_tasks_and_recompute_consultation_status(monkeypatch, tmp_path):
+    database = tmp_path / "consultas.sqlite3"
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(database))
+    with web_module._connect() as connection:
+        connection.execute(
+            "INSERT INTO consultas "
+            "(id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) "
+            "VALUES ('interrupted', 'test-workspace', 'CNPJ', 'hash-1', '**.***.***/****-95', "
+            "'em_andamento', '2026-11-09T10:00:00+00:00')"
+        )
+        connection.executemany(
+            "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
+            [
+                ('site-1', 'interrupted', 'receita_inss_cnpj', 'pendente'),
+                ('site-2', 'interrupted', 'fgts', 'rodando'),
+            ],
+        )
+        connection.execute(
+            "INSERT INTO consultas "
+            "(id, workspace_id, documento_tipo, documento_hash, documento_mascarado, status, iniciado_em) "
+            "VALUES ('manual-pending', 'test-workspace', 'CNPJ', 'hash-2', '**.***.***/****-95', "
+            "'em_andamento', '2026-11-09T10:01:00+00:00')"
+        )
+        connection.executemany(
+            "INSERT INTO consulta_sites (id, consulta_id, site_codigo, status) VALUES (?, ?, ?, ?)",
+            [
+                ('site-3', 'manual-pending', 'cndt', 'aguardando_manual'),
+                ('site-4', 'manual-pending', 'ceis_cgu', 'aguardando_captcha'),
+            ],
+        )
+
+    web_module._recover_interrupted_site_tasks()
+
+    with web_module._connect() as connection:
+        interrupted_sites = connection.execute(
+            "SELECT status, resultado FROM consulta_sites WHERE consulta_id = 'interrupted' ORDER BY rowid"
+        ).fetchall()
+        assert [row["status"] for row in interrupted_sites] == ["erro", "erro"]
+        assert all("reiniciou" in json.loads(row["resultado"])["erro"] for row in interrupted_sites)
+        assert connection.execute(
+            "SELECT status FROM consultas WHERE id = 'interrupted'"
+        ).fetchone()["status"] == "erro"
+        manual_sites = connection.execute(
+            "SELECT status FROM consulta_sites WHERE consulta_id = 'manual-pending' ORDER BY rowid"
+        ).fetchall()
+        assert [row["status"] for row in manual_sites] == ["aguardando_manual", "erro"]
+        assert connection.execute(
+            "SELECT status FROM consultas WHERE id = 'manual-pending'"
+        ).fetchone()["status"] == "aguardando_manual"
+        assert connection.execute(
+            "SELECT COUNT(*) FROM consulta_eventos WHERE evento = 'site_erro'"
+        ).fetchone()[0] == 3
+
+
 def test_automated_portals_are_submitted_without_manual_portals(monkeypatch, tmp_path):
     monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
     submitted_sites = []
@@ -92,7 +154,7 @@ def test_sequential_automated_portal_consultations_share_one_folder(monkeypatch,
     assert submitted_sites == ["inelegibilidade_cnj", "tcu_inidoneos"]
 
 
-def test_manual_portal_session_opens_link_without_running_automation(monkeypatch, tmp_path):
+def test_cndt_manual_session_opens_in_client_browser_and_waits_for_pdf(monkeypatch, tmp_path):
     output_root = tmp_path / "downloads"
     monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
     monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
@@ -108,22 +170,22 @@ def test_manual_portal_session_opens_link_without_running_automation(monkeypatch
 
     assert response.status_code == 201
     body = response.json()
-    assert body["url"] == "https://cndt-certidao.tst.jus.br/"
-    assert body["nome_pdf"] == "4_cndt.pdf"
+    assert body["url"] == "https://cndt-certidao.tst.jus.br/gerarCertidao"
+    assert body["nome_pdf"] == "5_cndt.pdf"
     assert body["status"] == "aguardando_manual"
     assert body["consulta"]["sites"][0]["status"] == "aguardando_manual"
     assert Path(body["pasta_destino"]).is_dir()
     assert submitted == []
 
-    writer = PdfWriter()
-    writer.add_blank_page(width=300, height=400)
-    with (Path(body["pasta_destino"]) / body["nome_pdf"]).open("wb") as pdf_file:
-        writer.write(pdf_file)
-
-    completed = client.get(f"/api/v1/consultas/{body['consulta_id']}").json()["consulta"]
-    assert completed["status"] == "concluida"
-    assert completed["sites"][0]["status"] == "sucesso"
-    assert completed["sites"][0]["resultado"]["pdf_sha256"]
+    duplicate = client.post("/api/v1/consultas/manual", json={
+        "documento": "12.345.678/0001-95",
+        "tipo": "CNPJ",
+        "site": "cndt",
+        "consulta_id": body["consulta_id"],
+    })
+    assert duplicate.status_code == 201
+    assert duplicate.json()["consulta_id"] == body["consulta_id"]
+    assert submitted == []
 
 
 def test_manual_portal_reuses_active_consultation_folder(monkeypatch, tmp_path):
@@ -156,30 +218,42 @@ def test_manual_portal_reuses_active_consultation_folder(monkeypatch, tmp_path):
         "inelegibilidade_cnj", "cndt",
     }
 
-    writer = PdfWriter()
-    writer.add_blank_page(width=300, height=400)
-    with (original_folder / "cndt.pdf").open("wb") as pdf_file:
-        writer.write(pdf_file)
     refreshed = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
 
     assert refreshed["pasta_destino"] == str(original_folder.resolve())
-    assert next(site for site in refreshed["sites"] if site["codigo"] == "cndt")["status"] == "sucesso"
-    assert {item["nome"] for item in refreshed["arquivos_pdf"]} == {"cndt.pdf"}
+    assert next(site for site in refreshed["sites"] if site["codigo"] == "cndt")["status"] == "aguardando_manual"
+    assert not refreshed["arquivos_pdf"]
 
 
-def test_automated_consultation_rejects_manual_only_portals(monkeypatch, tmp_path):
+@pytest.mark.parametrize("site_code", ["cndt", "cadin"])
+def test_automated_consultation_rejects_manual_only_portals(monkeypatch, tmp_path, site_code):
     monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
     response = TestClient(app).post("/api/v1/consultas", json={
         "documento": "12.345.678/0001-95",
         "tipo": "CNPJ",
-        "sites": ["cndt"],
+        "sites": [site_code],
     })
 
     assert response.status_code == 422
     assert "Macros ainda não implementados" in str(response.json()["detail"])
 
 
-def test_each_captcha_portal_starts_its_own_manual_session(monkeypatch, tmp_path):
+def test_fgts_accepts_cpf_consultations(monkeypatch, tmp_path):
+    output_root = tmp_path / "downloads"
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
+
+    response = TestClient(app).post("/api/v1/consultas", json={
+        "documento": "529.982.247-25",
+        "tipo": "CPF",
+        "sites": ["fgts"],
+    })
+
+    assert response.status_code == 202
+    assert response.json()["consulta"]["sites"][0]["codigo"] == "fgts"
+
+
+def test_each_manual_portal_starts_its_own_manual_session(monkeypatch, tmp_path):
     output_root = tmp_path / "downloads"
     monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
     monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
@@ -187,7 +261,7 @@ def test_each_captcha_portal_starts_its_own_manual_session(monkeypatch, tmp_path
     monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: submitted.append(args))
     client = TestClient(app)
     sessions = []
-    for site_code in ("cndt", "ceis_cgu", "cartao_cnpj", "sicaf"):
+    for site_code in ("cndt", "ceis_cgu", "cartao_cnpj", "sicaf", "cadin"):
         response = client.post("/api/v1/consultas/manual", json={
             "documento": "12.345.678/0001-95",
             "tipo": "CNPJ",
@@ -197,12 +271,100 @@ def test_each_captcha_portal_starts_its_own_manual_session(monkeypatch, tmp_path
         sessions.append(response.json())
 
     assert {session["consulta"]["sites"][0]["codigo"] for session in sessions} == {
-        "cndt", "ceis_cgu", "cartao_cnpj", "sicaf",
+        "cndt", "ceis_cgu", "cartao_cnpj", "sicaf", "cadin",
     }
     assert {session["nome_pdf"] for session in sessions} == {
-        "4_cndt.pdf", "6_cgu_certidoes.pdf", "7_receita_cnpj_comprovante.pdf", "1_compras_gov.pdf",
+        "5_cndt.pdf", "7_cgu_certidoes.pdf", "8_receita_cnpj_comprovante.pdf", "1_compras_gov.pdf", "2_cadin.pdf",
     }
-    assert len({session["pasta_destino"] for session in sessions}) == 4
+    assert {
+        session["consulta"]["sites"][0]["codigo"]: session["url"]
+        for session in sessions
+    } == {
+        "cndt": "https://cndt-certidao.tst.jus.br/gerarCertidao",
+        "ceis_cgu": "https://certidoes.cgu.gov.br/",
+        "cartao_cnpj": "https://solucoes.receita.fazenda.gov.br/Servicos/cnpjreva/",
+        "sicaf": "https://www3.comprasnet.gov.br/sicaf-web/index.jsf",
+        "cadin": "https://cadin.pgfn.gov.br/#/home",
+    }
+    assert len({session["pasta_destino"] for session in sessions}) == 5
+    assert submitted == []
+
+
+@pytest.mark.parametrize(
+    ("document", "document_type", "expected_filename"),
+    [
+        ("12.345.678/0001-95", "CNPJ", "2_cadin.pdf"),
+        ("529.982.247-25", "CPF", "cadin.pdf"),
+    ],
+)
+def test_cadin_uses_manual_certificate_session_for_cpf_and_cnpj(
+    monkeypatch, tmp_path, document, document_type, expected_filename
+):
+    output_root = tmp_path / "downloads"
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
+    submitted = []
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: submitted.append(args))
+    client = TestClient(app)
+
+    response = client.post("/api/v1/consultas/manual", json={
+        "documento": document,
+        "tipo": document_type,
+        "site": "cadin",
+    })
+
+    assert response.status_code == 201
+    assert response.json()["url"] == "https://cadin.pgfn.gov.br/#/home"
+    assert response.json()["nome_pdf"] == expected_filename
+    assert response.json()["status"] == "aguardando_manual"
+    assert submitted == []
+
+
+@pytest.mark.parametrize(
+    ("site_code", "expected_filename"),
+    [
+        ("cndt", "5_cndt.pdf"),
+        ("ceis_cgu", "7_cgu_certidoes.pdf"),
+        ("cartao_cnpj", "8_receita_cnpj_comprovante.pdf"),
+        ("cadin", "2_cadin.pdf"),
+    ],
+)
+def test_client_manual_portals_accept_official_pdf_into_consultation_folder(
+    monkeypatch, tmp_path, site_code, expected_filename
+):
+    output_root = tmp_path / "downloads"
+    monkeypatch.setenv("CERTHUB_DB_PATH", str(tmp_path / "consultas.sqlite3"))
+    monkeypatch.setattr(web_module, "OUTPUT_ROOT", output_root)
+    submitted = []
+    monkeypatch.setattr(SITE_EXECUTOR, "submit", lambda *args, **kwargs: submitted.append(args))
+    client = TestClient(app)
+    session = client.post("/api/v1/consultas/manual", json={
+        "documento": "12.345.678/0001-95",
+        "tipo": "CNPJ",
+        "site": site_code,
+    }).json()
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    pdf_contents = BytesIO()
+    writer.write(pdf_contents)
+    writer.close()
+
+    uploaded = client.post(
+        f"/api/v1/consultas/{session['consulta_id']}/sites/{site_code}/upload",
+        headers={"Content-Type": "application/pdf"},
+        content=pdf_contents.getvalue(),
+    )
+
+    assert uploaded.status_code == 200
+    assert uploaded.json()["arquivo"] == expected_filename
+    assert (Path(session["pasta_destino"]) / expected_filename).read_bytes().startswith(b"%PDF-")
+    consultation = client.get(
+        f"/api/v1/consultas/{session['consulta_id']}"
+    ).json()["consulta"]
+    site_result = next(site for site in consultation["sites"] if site["codigo"] == site_code)
+    assert site_result["status"] == "sucesso"
+    assert site_result["resultado"]["pdf_sha256"] == uploaded.json()["sha256"]
     assert submitted == []
 
 
@@ -310,6 +472,21 @@ def test_consultation_accepts_and_deletes_uploaded_pdf(monkeypatch, tmp_path):
         content=contents.getvalue(),
     )
     assert invalid_name.status_code == 422
+
+    preview = client.get(
+        f"/api/v1/consultas/{consultation_id}/arquivos/{quote(filenames[0])}/visualizar"
+    )
+    assert preview.status_code == 200
+    assert preview.headers["content-type"] == "application/pdf"
+    assert preview.headers["content-disposition"] == "inline"
+    assert preview.content == contents.getvalue()
+
+    with monkeypatch.context() as context:
+        context.setitem(app.dependency_overrides, require_workspace, lambda: "other-workspace")
+        inaccessible_preview = client.get(
+            f"/api/v1/consultas/{consultation_id}/arquivos/{quote(filenames[0])}/visualizar"
+        )
+    assert inaccessible_preview.status_code == 404
 
     deleted = client.delete(
         f"/api/v1/consultas/{consultation_id}/arquivos/{quote(filenames[2])}"
@@ -459,7 +636,7 @@ def test_simples_nacional_manual_fallback_is_available_for_hcaptcha(monkeypatch,
     assert catalog_site["manual_only"] is False
     assert response.status_code == 201
     assert response.json()["url"] == web_module.SITE_FLOWS["simples_nacional"]["url"]
-    assert response.json()["nome_pdf"] == "9_simples_nacional.pdf"
+    assert response.json()["nome_pdf"] == "10_simples_nacional.pdf"
 
 
 def test_simples_nacional_error_continues_manually_in_same_session(monkeypatch, tmp_path):
@@ -484,7 +661,7 @@ def test_simples_nacional_error_continues_manually_in_same_session(monkeypatch, 
     fallback = client.post(f"/api/v1/consultas/{consultation_id}/sites/simples_nacional/manual")
     assert fallback.status_code == 200
     assert Path(fallback.json()["pasta_destino"]) == original_folder
-    assert fallback.json()["nome_pdf"] == "9_simples_nacional.pdf"
+    assert fallback.json()["nome_pdf"] == "10_simples_nacional.pdf"
 
     writer = PdfWriter()
     writer.add_blank_page(width=300, height=400)
@@ -605,9 +782,10 @@ def test_catalog_and_api_status(monkeypatch, tmp_path):
     history = client.get("/api/v1/consultas")
 
     assert catalog.status_code == 200
-    assert len(catalog.json()["sites"]) == 10
+    assert len(catalog.json()["sites"]) == 11
     assert {site["codigo"]: site["nome"] for site in catalog.json()["sites"]} == {
         "sicaf": "SICAF — Compras.gov.br",
+        "cadin": "Cadin — Cadastro Informativo de Créditos não Quitados do Setor Público Federal",
         "receita_inss_cnpj": "Certidão de Pessoa Jurídica (CNPJ)",
         "receita_inss_cpf": "Certidão de Pessoa Física (CPF)",
         "fgts": "Certificado de Regularidade do FGTS (CRF)",
@@ -620,16 +798,20 @@ def test_catalog_and_api_status(monkeypatch, tmp_path):
     }
     configured = {site["codigo"] for site in catalog.json()["sites"] if site["integration_configured"]}
     manual_captcha_codes = {"cndt", "ceis_cgu", "cartao_cnpj"}
-    manual_codes = manual_captcha_codes | {"sicaf"}
+    manual_token_codes = {"sicaf", "cadin"}
+    manual_codes = manual_captcha_codes | manual_token_codes
     assert configured == {site["codigo"] for site in catalog.json()["sites"]} - manual_codes
     catalog_by_code = {site["codigo"]: site for site in catalog.json()["sites"]}
     expected_modes = {**SITE_EXECUTION_MODES, **{code: "MANUAL" for code in manual_captcha_codes}}
     assert {code: site["execution_mode"] for code, site in catalog_by_code.items()} == expected_modes
     assert {code for code, site in catalog_by_code.items() if site["manual_only"]} == manual_codes
     assert all(not catalog_by_code[code]["integration_configured"] for code in manual_codes)
-    assert catalog_by_code["sicaf"]["manual_mode"] == "token"
+    assert all(catalog_by_code[code]["manual_mode"] == "token" for code in manual_token_codes)
     assert all(catalog_by_code[code]["manual_mode"] == "captcha" for code in manual_captcha_codes)
-    assert all(portal["tipo"] == "automacao" for portal in load_certidoes_config()["portais"])
+    assert catalog_by_code["cadin"]["document_types"] == ["CNPJ", "CPF"]
+    configured_portals = load_certidoes_config()["portais"]
+    assert next(portal for portal in configured_portals if portal["id"] == "cadin")["tipo"] == "manual"
+    assert all(portal["tipo"] == "automacao" for portal in configured_portals if portal["id"] != "cadin")
     cnj = next(site for site in catalog.json()["sites"] if site["codigo"] == "inelegibilidade_cnj")
     assert cnj["url"].endswith("consultar_requerido.php?validar=form")
     assert history.json() == {"consultas": []}
@@ -848,13 +1030,13 @@ def test_workspace_names_are_unique_and_consultation_files_are_isolated(monkeypa
         json={
             "documento": "12.345.678/0001-95",
             "tipo": "CNPJ",
-            "site": "cndt",
+            "site": "ceis_cgu",
             "consulta_id": consultation_id,
         },
     )
     assert manual.status_code == 201
     uploaded = client.post(
-        f"/api/v1/consultas/{consultation_id}/sites/cndt/upload",
+        f"/api/v1/consultas/{consultation_id}/sites/ceis_cgu/upload",
         headers={**ana_headers, "Content-Type": "application/pdf"},
         content=pdf_bytes.getvalue(),
     )
@@ -864,7 +1046,7 @@ def test_workspace_names_are_unique_and_consultation_files_are_isolated(monkeypa
     )
     assert archive.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
-        assert set(zipped.namelist()) == {"receita_cnpj.pdf", "4_cndt.pdf"}
+        assert set(zipped.namelist()) == {"receita_cnpj.pdf", "7_cgu_certidoes.pdf"}
     assert (output_root / first.json()["workspace_id"]).is_dir()
     assert (output_root / second.json()["workspace_id"]).is_dir() is False
 
@@ -942,18 +1124,18 @@ def test_cnpj_pdf_files_are_numbered_in_the_official_order(monkeypatch, tmp_path
     consultation = client.get(f"/api/v1/consultas/{consultation_id}").json()["consulta"]
 
     assert [item["nome"] for item in consultation["arquivos_pdf"]] == [
-        "2_receita_cnpj.pdf",
-        "3_fgts_crf.pdf",
-        "9_simples_nacional.pdf",
+        "3_receita_cnpj.pdf",
+        "4_fgts_crf.pdf",
+        "10_simples_nacional.pdf",
     ]
 
     archive = client.get(f"/api/v1/consultas/{consultation_id}/download.zip")
     assert archive.status_code == 200
     with zipfile.ZipFile(BytesIO(archive.content)) as zipped:
         assert zipped.namelist() == [
-            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 2_receita_cnpj.pdf",
-            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 3_fgts_crf.pdf",
-            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 9_simples_nacional.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 3_receita_cnpj.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 4_fgts_crf.pdf",
+            "LOC - SERV ESTACIONAMENTOS COLATINA LTDA - 10_simples_nacional.pdf",
         ]
 
 

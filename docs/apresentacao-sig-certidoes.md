@@ -44,7 +44,7 @@ O SIG-Certidões concentra essa jornada em uma única interface e direciona cada
 
 - Identificação do tipo de documento: CPF ou CNPJ.
 - Campo único para informar o documento.
-- Catálogo com 10 serviços oficiais.
+- Catálogo com 11 serviços oficiais.
 - Checkbox para selecionar uma ou várias certidões.
 - Botão individual **Consultar** em cada linha.
 - Botão **Consultar selecionadas** para uma operação em lote.
@@ -66,11 +66,12 @@ O SIG-Certidões concentra essa jornada em uma única interface e direciona cada
 
 ## Slide 4 — Portais disponíveis
 
-O catálogo atual contém 10 serviços oficiais:
+O catálogo atual contém 11 serviços oficiais:
 
 | Serviço exibido | Órgão | Operação atual |
 | --- | --- | --- |
 | Compras.gov.br · Acesse sua Conta | Compras.gov.br | Acesso direto ao portal |
+| Cadin | PGFN | Manual; CPF/CNPJ; certificado digital e envio do PDF |
 | Certidão de Pessoa Jurídica (CNPJ) | Receita Federal | Automação integrada |
 | Certidão de Pessoa Física (CPF) | Receita Federal | Acesso direto ao portal |
 | Certificado de Regularidade do FGTS (CRF) | Caixa Econômica Federal | Automação integrada |
@@ -87,7 +88,7 @@ Todos os acessos utilizam os endereços oficiais cadastrados no catálogo da apl
 
 ## Slide 5 — Automação integrada
 
-Atualmente existem três fluxos Playwright operacionais:
+Atualmente existem seis fluxos automáticos visíveis via CDP: CNJ, Receita Federal CNPJ e CPF, FGTS, TCU e Simples Nacional. Os exemplos detalhados abaixo ilustram alguns desses fluxos.
 
 ### CNJ
 
@@ -111,32 +112,30 @@ Atualmente existem três fluxos Playwright operacionais:
 ### FGTS — CRF
 
 1. Abre a Consulta de Regularidade do Empregador.
-2. Envia somente os dígitos do CNPJ.
-3. Mantém a UF em branco quando aplicável.
-4. Executa a consulta.
-5. Localiza o link do Certificado de Regularidade do FGTS.
-6. Clica em **Visualizar**.
-7. Clica em **Imprimir**.
-8. Gera o PDF automaticamente.
+2. Seleciona CPF ou CNPJ conforme o documento.
+3. Envia somente os dígitos do documento no campo Inscrição.
+4. Mantém a UF em branco quando aplicável.
+5. Executa a consulta.
+6. Localiza o link do Certificado de Regularidade do FGTS.
+7. Clica em **Visualizar**.
+8. O botão abre a impressão do certificado; o SIGi gera o PDF oficial automaticamente.
 9. Valida se o arquivo gerado começa com a assinatura de PDF e calcula seu hash.
 
 ---
 
 ## Slide 6 — Acesso manual aos demais portais
 
-Os sete serviços sem automação Playwright não ficam indisponíveis.
+Os cinco serviços manuais continuam disponíveis no painel.
 
-Ao clicar em **Consultar**, o sistema abre o endereço oficial em uma nova aba. Isso permite que o operador continue o procedimento diretamente no órgão responsável, com a sessão e os desafios apresentados pelo próprio portal.
+Ao clicar em **Abrir site**, **Abrir SICAF** ou **Abrir Cadin**, o sistema abre o endereço oficial em uma nova aba. Isso permite que o operador continue o procedimento diretamente no órgão responsável.
 
 Esse modelo é usado para:
 
-- Compras.gov.br.
-- Receita Federal — CPF.
 - CNDT.
 - CGU.
 - Comprovante de Inscrição e de Situação Cadastral.
-- TCU.
-- Simples Nacional.
+- SICAF / Compras.gov.br, com certificado digital/token.
+- Cadin / PGFN, para CPF ou CNPJ, com certificado digital.
 
 ---
 
@@ -277,7 +276,7 @@ Usar um CNPJ de teste autorizado.
 ### Roteiro
 
 1. Abrir o painel SIG-Certidões.
-2. Mostrar o catálogo com os 10 serviços.
+2. Mostrar o catálogo com os 11 serviços.
 3. Selecionar CNPJ.
 4. Informar o CNPJ de demonstração.
 5. Marcar CNJ, Receita Federal CNPJ e FGTS.
@@ -311,8 +310,8 @@ O operador trabalha em um único painel, mas o documento continua sendo emitido 
 
 Para a apresentação, estas limitações devem ser comunicadas de forma objetiva:
 
-- Três portais possuem automação integrada: CNJ, Receita Federal CNPJ e FGTS.
-- Os demais sete portais são abertos para consulta manual no endereço oficial.
+- Seis serviços possuem automação integrada via CDP.
+- Cinco serviços seguem fluxo manual no portal oficial; SICAF e Cadin exigem certificado digital/token.
 - CAPTCHAs interativos dependem de uma pessoa.
 - A fila de execução está em memória nesta instância.
 - Não há autenticação ou autorização por usuário.
@@ -352,13 +351,13 @@ Para a apresentação, estas limitações devem ser comunicadas de forma objetiv
 
 ### SIG-Certidões em uma frase
 
-Uma central institucional que organiza dez fontes oficiais, automatiza os fluxos prioritários e mantém os demais serviços acessíveis no portal de origem.
+Uma central institucional que organiza onze fontes oficiais, automatiza os fluxos prioritários e mantém os demais serviços acessíveis no portal de origem.
 
 ### Resultado entregue
 
 - Painel web responsivo.
-- Catálogo oficial de 10 serviços.
-- Três automações Playwright.
+- Catálogo oficial de 11 serviços.
+- Seis automações Playwright e cinco fluxos manuais.
 - Consulta manual integrada por links oficiais.
 - Validação de CPF/CNPJ.
 - CAPTCHA com participação humana.
@@ -373,6 +372,6 @@ O SIG-Certidões já funciona como base operacional controlada e pode evoluir pa
 
 ## Nota para o apresentador
 
-Evitar afirmar que todos os dez portais já emitem documentos automaticamente. A formulação correta é:
+Evitar afirmar que todos os onze serviços já emitem documentos automaticamente. A formulação correta é:
 
-> “O catálogo reúne dez serviços oficiais. Três já possuem automação integrada e os outros sete são acessados diretamente no portal oficial a partir do mesmo painel.”
+> “O catálogo reúne onze serviços oficiais: seis contam com automação integrada e cinco dependem de autenticação ou emissão manual e envio do PDF pelo painel.”

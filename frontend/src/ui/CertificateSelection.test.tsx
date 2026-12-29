@@ -18,7 +18,6 @@ const certificates: Certificate[] = [
     integration_configured: true,
     manual_only: false,
     manual_mode: null,
-    category: 'Automáticas',
   },
   {
     codigo: 'fgts_crf',
@@ -31,7 +30,6 @@ const certificates: Certificate[] = [
     integration_configured: true,
     manual_only: false,
     manual_mode: null,
-    category: 'Automáticas',
   },
 ];
 
@@ -68,14 +66,19 @@ function CertificateSelectionHarness() {
 describe('Certificate list selection and fixed action bar', () => {
   afterEach(cleanup);
 
-  it('does not render the action bar when no certificate is selected', () => {
+  it('keeps the action bar visible and disables actions when nothing is selected', () => {
     render(<CertificateSelectionHarness />);
 
-    expect(screen.queryByRole('button', { name: 'Limpar seleção' })).toBeNull();
+    expect(screen.getByText('Nenhuma certidão selecionada')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Limpar seleção' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Consultar selecionadas' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('selects a certificate when its card is clicked and displays the action bar', () => {
     render(<CertificateSelectionHarness />);
+
+    expect(screen.queryByText(/captcha/i)).toBeNull();
+    expect(screen.queryByText('Sem CAPTCHA esperado')).toBeNull();
 
     fireEvent.click(screen.getByText('Certidão de Pessoa Jurídica (CNPJ)'));
 
@@ -93,7 +96,7 @@ describe('Certificate list selection and fixed action bar', () => {
     expect(screen.getByText('1 certidão selecionada')).toBeTruthy();
   });
 
-  it('clears all checkboxes and hides the action bar', () => {
+  it('clears all checkboxes and keeps the disabled action bar visible', () => {
     render(<CertificateSelectionHarness />);
 
     fireEvent.click(screen.getByText('Certidão de Pessoa Jurídica (CNPJ)'));
@@ -106,6 +109,7 @@ describe('Certificate list selection and fixed action bar', () => {
     expect(screen.getByRole('checkbox', {
       name: 'Selecionar Certificado de Regularidade do FGTS',
     }) as HTMLInputElement).toHaveProperty('checked', false);
-    expect(screen.queryByRole('button', { name: 'Limpar seleção' })).toBeNull();
+    expect(screen.getByText('Nenhuma certidão selecionada')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Limpar seleção' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

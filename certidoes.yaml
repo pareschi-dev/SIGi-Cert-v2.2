@@ -10,7 +10,7 @@ principios:
 downloads:
   diretorio_base: "CERTHUB_DOWNLOADS_DIR (vazio = pasta Downloads do sistema)"
   pasta_consulta: "{documento_digitos}_{YYYY-MM-DD}_{HH-MM-SS}"
-  arquivo: "{n}_{site_id}.pdf nas consultas de CNPJ (n = ordem oficial 1 a 9 da tabela do operador); {site_id}.pdf nas consultas de CPF"
+  arquivo: "{n}_{site_id}.pdf nas consultas de CNPJ (n = ordem oficial 1 a 10 da tabela do operador); {site_id}.pdf nas consultas de CPF"
 
 portais:
   - id: compras_gov
@@ -21,6 +21,15 @@ portais:
     implementado: true
     url_inicial: "https://www3.comprasnet.gov.br/sicaf-web/index.jsf"
     observacoes: ["A automação aguarda autenticação do operador e gera PDF da certidão aberta no SICAF."]
+
+  - id: cadin
+    nome: "Cadin — Cadastro Informativo de Créditos não Quitados do Setor Público Federal"
+    orgao: "Procuradoria-Geral da Fazenda Nacional"
+    tipo: manual
+    modo: TOKEN
+    implementado: false
+    url_inicial: "https://cadin.pgfn.gov.br/#/home"
+    observacoes: ["Fluxo manual: o operador autentica com certificado digital, emite e envia o PDF pelo painel."]
 
   - id: receita_cnpj
     nome: "Certidão de Pessoa Jurídica (CNPJ)"
@@ -60,14 +69,13 @@ portais:
     tipo: automacao
     modo: VISÍVEL
     implementado: true
-    url_inicial: "https://consulta-crf.caixa.gov.br/consultacrf/pages/consultaEmpregador.jsf"
+    url_inicial: "https://consulta-crf.caixa.gov.br/consulta-crf"
     seletores:
-      tipo_inscricao: "select[id='mainForm:tipoEstabelecimento']"
-      campo_inscricao: "input[id='mainForm:txtInscricao1']"
-      campo_uf: "select[id='mainForm:uf']"
-      botao_consultar: "input[id='mainForm:btnConsultar']"
-      link_crf: "a:has-text('Certificado de Regularidade do FGTS - CRF')"
-      botao_visualizar: "role=button[name='Visualizar']"
+      tipo_inscricao: "input#dsc-isf-0"
+      campo_inscricao: "input#dsc-itf-0, role=textbox[name='Inscrição'], input[placeholder*='12.345.678/0001-00' i]"
+      botao_consultar: "dsc-button#consultar-button, role=button[name='Consultar']"
+      link_crf: "a.caixa-link:has-text('Certificado de Regularidade do FGTS - CRF')"
+      botao_visualizar: "button.btn-visualizar"
 
   - id: cndt
     nome: "Certidão Negativa de Débitos Trabalhistas"

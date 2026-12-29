@@ -6,6 +6,10 @@ import {
   CertidaoItem,
   Dashboard,
   movePdfInOrder,
+  manualPdfName,
+  maskDocumentForDisplay,
+  orderCertificateSites,
+  pendingManualUploadSession,
   SelectionActionBar,
   filenameFromDisposition,
 } from './Dashboard';
@@ -14,16 +18,19 @@ describe('Dashboard rendering', () => {
   it('renders the certificate consultation form without summary metrics', () => {
     const markup = renderToStaticMarkup(<Dashboard />);
 
-    expect(markup).toContain('Central de certidões');
     expect(markup).toContain('aria-label="SIGi início"');
     expect(markup).toContain('Sistema Inteligente de Gestão Integrada');
+    expect(markup).not.toContain('Consultas externas');
+    expect(markup).not.toContain('Central de certidões');
+    expect(markup).not.toContain('Selecione uma certidão para abrir o portal');
     expect(markup).not.toContain('Sites no catálogo');
     expect(markup).not.toContain('Fluxos automatizados');
     expect(markup).not.toContain('Solicitações recentes');
     expect(markup).toContain('value="CNPJ"');
     expect(markup).toContain('CPF/CNPJ não é persistido em claro');
-    expect(markup).toContain('Arquivos da consulta');
+    expect(markup).toContain('Unir PDFs');
     expect(markup).toContain('Inicie uma consulta para acompanhar os PDFs.');
+    expect(markup).not.toContain('Categorias de certidões');
   });
 
   it('shows an empty consultation history before data is loaded', () => {
@@ -31,6 +38,7 @@ describe('Dashboard rendering', () => {
 
     expect(markup).toContain('Histórico de consultas');
     expect(markup).toContain('Nenhuma consulta iniciada ainda.');
+    expect(markup.indexOf('class="panel history-panel"')).toBeGreaterThan(markup.indexOf('</aside>'));
   });
 
   it('renders the document input as an accessible recent-entry combobox', () => {
@@ -39,9 +47,77 @@ describe('Dashboard rendering', () => {
     expect(markup).toContain('role="combobox"');
     expect(markup).toContain('aria-autocomplete="list"');
   });
+
 });
 
 describe('Certificate selection cards', () => {
+  it('shows the canonical CNDT filename for each document type', () => {
+    expect(manualPdfName('cndt', 'CNPJ')).toBe('5_cndt.pdf');
+    expect(manualPdfName('cndt', 'CPF')).toBe('cndt.pdf');
+    expect(manualPdfName('sicaf', 'CNPJ')).toBe('1_compras_gov.pdf');
+    expect(manualPdfName('cadin', 'CNPJ')).toBe('2_cadin.pdf');
+    expect(manualPdfName('cadin', 'CPF')).toBe('cadin.pdf');
+  });
+
+  it('matches the document mask and never selects a different consultation for upload', () => {
+    const activeConsultation = {
+      id: 'current-cnpj',
+      documento_tipo: 'CNPJ',
+      documento_mascarado: '**.***.***/****-27',
+      iniciado_em: '2026-11-19T13:41:44-03:00',
+      sites: [
+        { codigo: 'cndt', status: 'aguardando_manual', resultado: null },
+        { codigo: 'ceis_cgu', status: 'aguardando_manual', resultado: null },
+      ],
+    };
+
+    expect(maskDocumentForDisplay('CNPJ', '12.345.678/0001-27'))
+      .toBe('**.***.***/****-27');
+    expect(maskDocumentForDisplay('CPF', '123.456.789-09'))
+      .toBe('***.***.***-09');
+    expect(maskDocumentForDisplay('CNPJ', '12.345'))
+      .toBeNull();
+    expect(pendingManualUploadSession(
+      activeConsultation, 'cndt', 'CNPJ', '**.***.***/****-27',
+    )?.id).toBe('current-cnpj');
+    expect(pendingManualUploadSession(
+      activeConsultation, 'cndt', 'CNPJ', '**.***.***/****-96',
+    )).toBeNull();
+    expect(pendingManualUploadSession(
+      activeConsultation, 'ceis_cgu', 'CNPJ', '**.***.***/****-27',
+    )?.id).toBe('current-cnpj');
+  });
+
+  it('places Cadin directly after SICAF in the certificate sequence', () => {
+    const sites = [
+      'simples_nacional',
+      'tcu_inidoneos',
+      'cartao_cnpj',
+      'ceis_cgu',
+      'inelegibilidade_cnj',
+      'cndt',
+      'fgts',
+      'receita_inss_cpf',
+      'receita_inss_cnpj',
+      'cadin',
+      'sicaf',
+    ].map(codigo => ({ codigo }));
+
+    expect(orderCertificateSites(sites).map(site => site.codigo)).toEqual([
+      'sicaf',
+      'cadin',
+      'receita_inss_cnpj',
+      'receita_inss_cpf',
+      'fgts',
+      'cndt',
+      'inelegibilidade_cnj',
+      'ceis_cgu',
+      'cartao_cnpj',
+      'tcu_inidoneos',
+      'simples_nacional',
+    ]);
+  });
+
   it('renders a controlled checkbox and a link to the official portal', () => {
     const markup = renderToStaticMarkup(
       <CertidaoItem
@@ -56,7 +132,6 @@ describe('Certificate selection cards', () => {
           integration_configured: true,
           manual_only: false,
           manual_mode: null,
-          category: 'Automáticas',
         }}
         selecionada
         disabled={false}
@@ -67,25 +142,96 @@ describe('Certificate selection cards', () => {
     expect(markup).toContain('<article');
     expect(markup).toContain('type="checkbox"');
     expect(markup).toContain('checked=""');
-    expect(markup).toContain('border-blue-500 bg-blue-50/50');
+    expect(markup).toContain('is-selected');
     expect(markup).toContain('href="https://example.com"');
     expect(markup).toContain('target="_blank"');
     expect(markup).toContain('rel="noopener noreferrer"');
     expect(markup).toContain('Abrir portal');
     expect(markup).not.toContain('Consultar');
   });
+
+  it('shows an indeterminate bar only while a portal is running', () => {
+    const certidao = {
+      codigo: 'receita_inss_cnpj',
+      nome: 'Certidão de Pessoa Jurídica (CNPJ)',
+      orgao: 'Receita Federal',
+      captcha: 'Desafio assistido',
+      url: 'https://example.com',
+      execution_mode: 'VISÍVEL' as const,
+      document_types: ['CNPJ'] as ('CPF' | 'CNPJ')[],
+      integration_configured: true,
+      manual_only: false,
+      manual_mode: null,
+    };
+    const runningMarkup = renderToStaticMarkup(
+      <CertidaoItem
+        certidao={certidao}
+        selecionada={false}
+        disabled={false}
+        andamento={{ codigo: certidao.codigo, status: 'rodando', resultado: { detalhe: 'Consultando o portal' } }}
+        onChange={() => undefined}
+      />,
+    );
+    expect(runningMarkup).toContain('Em andamento');
+    expect(runningMarkup).toContain('Consultando o portal');
+    expect(runningMarkup).toContain('role="progressbar"');
+    expect(runningMarkup).not.toContain('aria-valuenow');
+
+    const waitingMarkup = renderToStaticMarkup(
+      <CertidaoItem
+        certidao={certidao}
+        selecionada={false}
+        disabled={false}
+        andamento={{ codigo: certidao.codigo, status: 'aguardando_captcha', resultado: null }}
+        mensagemCaptcha="Resolva o CAPTCHA na aba oficial."
+        onChange={() => undefined}
+      />,
+    );
+    expect(waitingMarkup).toContain('Aguardando resolução do CAPTCHA');
+    expect(waitingMarkup).toContain('Resolva o CAPTCHA na aba oficial.');
+    expect(waitingMarkup).not.toContain('role="progressbar"');
+  });
+
+  it('does not mark a manual portal complete while waiting for its PDF', () => {
+    const markup = renderToStaticMarkup(
+      <CertidaoItem
+        certidao={{
+          codigo: 'cndt',
+          nome: 'Certidão Negativa de Débitos Trabalhistas',
+          orgao: 'Tribunal Superior do Trabalho',
+          captcha: 'Emissão manual',
+          url: 'https://example.com',
+          execution_mode: 'MANUAL',
+          document_types: ['CNPJ'],
+          integration_configured: true,
+          manual_only: true,
+          manual_mode: 'captcha',
+        }}
+        selecionada={false}
+        disabled={false}
+        andamento={{ codigo: 'cndt', status: 'aguardando_manual', resultado: null }}
+        onChange={() => undefined}
+      />,
+    );
+    expect(markup).toContain('Aguardando emissão e envio do PDF');
+    expect(markup).not.toContain('Concluída');
+    expect(markup).not.toContain('role="progressbar"');
+  });
 });
 
 describe('Selection action bar', () => {
-  it('renders only while at least one certificate is selected', () => {
-    expect(renderToStaticMarkup(
+  it('stays visible and disables actions when no certificates are selected', () => {
+    const emptyMarkup = renderToStaticMarkup(
       <SelectionActionBar
         selectedCount={0}
         disabled={false}
         onClear={() => undefined}
         onConsult={() => undefined}
       />,
-    )).toBe('');
+    );
+    expect(emptyMarkup).toContain('selection-action-bar');
+    expect(emptyMarkup).toContain('Nenhuma certidão selecionada');
+    expect(emptyMarkup).toContain('disabled=""');
 
     const markup = renderToStaticMarkup(
       <SelectionActionBar
@@ -95,7 +241,8 @@ describe('Selection action bar', () => {
         onConsult={() => undefined}
       />,
     );
-    expect(markup).toContain('fixed bottom-0 left-0 w-full z-50 bg-white shadow-lg p-4 flex justify-between items-center');
+    expect(markup).toContain('selection-action-bar');
+    expect(markup).toContain('selection-action-buttons');
     expect(markup).toContain('2 certidões selecionadas');
     expect(markup).toContain('Limpar seleção');
     expect(markup).toContain('Consultar selecionadas');

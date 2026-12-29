@@ -44,10 +44,57 @@ export const companyDirectory: DirectoryEntry[] = [
   { name: 'SERVIÇO AUTÔNOMO DE ÁGUA E ESGOTO - (SAAE) - SÃO MATEUS', document: '27.998.368/0001-47', type: 'CNPJ' },
 ];
 
-export function findDirectoryName(document: string): string | undefined {
+export function findDirectoryName(document: string, entries: DirectoryEntry[] = companyDirectory): string | undefined {
   const digits = document.replace(/\D/g, '');
   if (!digits) return undefined;
-  return companyDirectory.find(entry => entry.document.replace(/\D/g, '') === digits)?.name;
+  return entries.find(entry => entry.document.replace(/\D/g, '') === digits)?.name;
+}
+
+export function formatDirectoryDocument(document: string, type: DirectoryDocumentType): string {
+  const digits = document.replace(/\D/g, '').slice(0, type === 'CPF' ? 11 : 14);
+  if (type === 'CPF') {
+    return digits
+      .replace(/(\d{3})(\d)/, '$1.$2')
+      .replace(/(\d{3})(\d)/, '$1.$2')
+      .replace(/(\d{3})(\d{1,2})$/, '$1-$2');
+  }
+  return digits
+    .replace(/(\d{2})(\d)/, '$1.$2')
+    .replace(/(\d{3})(\d)/, '$1.$2')
+    .replace(/(\d{3})(\d)/, '$1/$2')
+    .replace(/(\d{4})(\d{1,2})$/, '$1-$2');
+}
+
+export function validateDirectoryCpf(document: string): boolean {
+  const digits = document.replace(/\D/g, '');
+  if (!/^(\d)\1{10}$/.test(digits) && digits.length === 11) {
+    let sum = 0;
+    for (let index = 0; index < 9; index += 1) sum += Number(digits[index]) * (10 - index);
+    let check = (sum * 10) % 11;
+    if (check === 10) check = 0;
+    if (check !== Number(digits[9])) return false;
+
+    sum = 0;
+    for (let index = 0; index < 10; index += 1) sum += Number(digits[index]) * (11 - index);
+    check = (sum * 10) % 11;
+    if (check === 10) check = 0;
+    return check === Number(digits[10]);
+  }
+  return false;
+}
+
+export function validateDirectoryCnpj(document: string): boolean {
+  const digits = document.replace(/\D/g, '');
+  if (digits.length !== 14 || /^(\d)\1{13}$/.test(digits)) return false;
+  const calculateDigit = (base: string, weights: number[]) => {
+    const sum = base.split('').reduce((total, digit, index) => total + Number(digit) * weights[index], 0);
+    const remainder = sum % 11;
+    return remainder < 2 ? 0 : 11 - remainder;
+  };
+  const firstWeights = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+  const secondWeights = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+  if (calculateDigit(digits.slice(0, 12), firstWeights) !== Number(digits[12])) return false;
+  return calculateDigit(digits.slice(0, 13), secondWeights) === Number(digits[13]);
 }
 
 export function filterDirectoryEntries(entries: DirectoryEntry[], query: string): DirectoryEntry[] {

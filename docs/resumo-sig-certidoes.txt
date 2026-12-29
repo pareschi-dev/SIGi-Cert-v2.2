@@ -11,18 +11,19 @@ Ele permite consultar informações de pessoas e empresas usando CPF ou CNPJ. O 
 
 CONSULTAS DISPONÍVEIS
 
-O sistema reúne 10 serviços oficiais:
+O sistema reúne 11 serviços oficiais:
 
 1. Compras.gov.br — acesso à conta e aos serviços oficiais.
-2. Receita Federal — Certidão de Pessoa Jurídica (CNPJ).
-3. Receita Federal — Certidão de Pessoa Física (CPF).
-4. Caixa Econômica Federal — Certificado de Regularidade do FGTS (CRF).
-5. Tribunal Superior do Trabalho — Certidão Negativa de Débitos Trabalhistas (CNDT).
-6. Conselho Nacional de Justiça — consulta de improbidade administrativa e inelegibilidade.
-7. Controladoria-Geral da União — Sistema de Certidões da CGU.
-8. Receita Federal — Comprovante de Inscrição e de Situação Cadastral do CNPJ.
-9. Tribunal de Contas da União — Certidão de Licitantes Inidôneos.
-10. Receita Federal — Consulta de Optantes pelo Simples Nacional.
+2. PGFN — Cadin (CPF e CNPJ; exige certificado digital).
+3. Receita Federal — Certidão de Pessoa Jurídica (CNPJ).
+4. Receita Federal — Certidão de Pessoa Física (CPF).
+5. Caixa Econômica Federal — Certificado de Regularidade do FGTS (CRF).
+6. Tribunal Superior do Trabalho — Certidão Negativa de Débitos Trabalhistas (CNDT).
+7. Conselho Nacional de Justiça — consulta de improbidade administrativa e inelegibilidade.
+8. Controladoria-Geral da União — Sistema de Certidões da CGU.
+9. Receita Federal — Comprovante de Inscrição e de Situação Cadastral do CNPJ.
+10. Tribunal de Contas da União — Certidão de Licitantes Inidôneos.
+11. Receita Federal — Consulta de Optantes pelo Simples Nacional.
 
 COMO O SISTEMA REALIZA AS CONSULTAS
 
@@ -54,11 +55,11 @@ COMO USAR
 
 O QUE O SISTEMA FAZ
 
-- Reúne 10 serviços oficiais.
+- Reúne 11 serviços oficiais.
 - Valida CPF e CNPJ antes da consulta.
 - Permite selecionar uma ou várias consultas.
 - Abre os portais oficiais dos órgãos responsáveis.
-- Automatiza três tipos de consulta.
+- Automatiza seis tipos de consulta; cinco serviços seguem fluxo manual.
 - Salva documentos em PDF quando possível.
 - Organiza os documentos por consulta e serviço.
 - Mantém um histórico local das solicitações.

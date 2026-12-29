@@ -6,7 +6,7 @@ from certhub.portals.base_portal import BasePortal
 
 class FGTSPortal(BasePortal):
     name = "fgts"
-    url = "https://consulta-crf.caixa.gov.br/consultacrf/pages/consultaEmpregador.jsf"
+    url = "https://consulta-crf.caixa.gov.br/consulta-crf"
 
     def __init__(self, request: EmissionRequest | None = None):
         super().__init__(request)

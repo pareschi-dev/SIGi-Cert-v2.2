@@ -5,11 +5,13 @@ import binascii
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from urllib import request as urllib_request
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +48,11 @@ SITE_FLOWS = {
             "execution_mode": "TOKEN",
             "file_id": "compras_gov",
             "url": "https://www3.comprasnet.gov.br/sicaf-web/index.jsf",
+    },
+    "cadin": {
+        "execution_mode": "TOKEN",
+        "file_id": "cadin",
+        "url": "https://cadin.pgfn.gov.br/#/home",
     },
     "receita_inss_cnpj": {
         "execution_mode": "VISÍVEL",
@@ -113,13 +120,44 @@ SITE_FLOWS = {
     "fgts": {
         "execution_mode": "VISÍVEL",
         "file_id": "fgts_crf",
-        "url": "https://consulta-crf.caixa.gov.br/consultacrf/pages/consultaEmpregador.jsf",
-        "document_type": ["select[id='mainForm:tipoEstabelecimento']", "select[name='mainForm:tipoEstabelecimento']"],
-        "document": ["input[name='mainForm:txtInscricao1']", "input[id='mainForm:txtInscricao1']"],
+        "url": "https://consulta-crf.caixa.gov.br/consulta-crf",
+        "document_type_input": [
+            "input#dsc-isf-0",
+            "role=combobox[name='Tipo de Inscrição Tipo de Inscrição']",
+        ],
+        "document_type": [
+            "select[id='mainForm:tipoEstabelecimento']",
+            "select[name='mainForm:tipoEstabelecimento']",
+        ],
+        "document": [
+            "input#dsc-itf-0",
+            "role=textbox[name='Inscrição']",
+            "input[name='mainForm:txtInscricao1']",
+            "input[id='mainForm:txtInscricao1']",
+            "input[name='inscricao' i]",
+            "input[formcontrolname='inscricao' i]",
+            "input[aria-label='Inscrição' i]",
+            "input[placeholder*='12.345.678/0001-00' i]",
+        ],
         "uf": ["select[name='mainForm:uf']", "select[id='mainForm:uf']"],
-        "submit": ["input[name='mainForm:btnConsultar']", "input[id='mainForm:btnConsultar']"],
-        "certificate_link": ["a:has-text('Certificado de Regularidade do FGTS - CRF')"],
-        "visualize": ["input[type='button'][value='Visualizar']", "button:has-text('Visualizar')"],
+        "submit": [
+            "dsc-button#consultar-button",
+            "input[name='mainForm:btnConsultar']",
+            "input[id='mainForm:btnConsultar']",
+            "role=button[name='Consultar']",
+            "button:has-text('Consultar')",
+            "input[value='Consultar']",
+        ],
+        "certificate_link": [
+            "a.caixa-link:has-text('Certificado de Regularidade do FGTS - CRF')",
+            "a:has-text('Certificado de Regularidade do FGTS - CRF')",
+            "a:has-text('Obtenha o Certificado')",
+        ],
+        "visualize": [
+            "button.btn-visualizar",
+            "input[type='button'][value='Visualizar']",
+            "button:has-text('Visualizar')",
+        ],
         "print": ["input[value='Imprimir']", "button:has-text('Imprimir')"],
         "digits_only": True,
     },
@@ -127,6 +165,12 @@ SITE_FLOWS = {
         "execution_mode": "VISÍVEL/CAPTCHA",
         "file_id": "cndt",
         "url": "https://cndt-certidao.tst.jus.br/",
+        "entry": [
+            "a[href*='gerarCertidao']",
+            "a:has-text('Emitir Certidão')",
+            "button:has-text('Emitir Certidão')",
+            "input[value='Emitir Certidão']",
+        ],
         "document": ["#cpfCnpj", "input[name='cpfCnpj']"],
         "submit": ["#botao-emitir", "input[type='submit'][value='Emitir Certidão']"],
         "success_notice": ["text=Certidão EMITIDA com sucesso", "text=Certidão emitida com sucesso"],
@@ -146,6 +190,10 @@ SITE_FLOWS = {
             "input[id*='cnpj' i]",
             "input[type='text']",
         ],
+        "person_type": {
+            "CNPJ": ["#tipoPessoaJuridica"],
+            "CPF": ["#tipoPessoaFisica"],
+        },
         # O portal só revela o botão "Gerar Certidão Negativa" depois que
         # "Pesquisar" executa a consulta e a tabela de resultados é renderizada.
         "search": [
@@ -158,6 +206,7 @@ SITE_FLOWS = {
             "input[value*='Gerar Certidão Negativa' i]",
             "button:has-text('Gerar Certidão Negativa')",
         ],
+        "result_url": "/certidao.php",
         "format_document": True,
         "captcha_image": ["img[src*='captcha' i]"],
         "captcha_input": ["input[name='captcha']"],
@@ -191,7 +240,11 @@ SITE_FLOWS = {
         "document": ["input[type='text']", "input[name='cpfCnpj']", "input[id*='cpfCnpj' i]"],
         "cpf_toggle": ["button[aria-label='Alternar consulta por CPF']", "button:has-text('CPF')"],
         "submit": ["button:has-text('Emitir certidão')"],
-        "download_button": ["button:has-text('Baixar Certidão')"],
+        "result_notice": ["text=Certidão emitida com sucesso"],
+        "download_button": [
+            "button[aria-label*='Baixar certidão em PDF' i]",
+            "button:has-text('Baixar Certidão')",
+        ],
     },
     "simples_nacional": {
         "execution_mode": "VISÍVEL",
@@ -224,9 +277,6 @@ SITE_FLOWS = {
 }
 
 
-_PARALLEL_CNPJ_CAPTCHA_SITES = frozenset({"cndt", "ceis_cgu", "cartao_cnpj"})
-
-
 def _apply_certidoes_rules(flows: dict[str, dict]) -> dict[str, dict]:
     configured = load_certidoes_config().get("portais", [])
     if not isinstance(configured, list):
@@ -254,7 +304,7 @@ def _apply_certidoes_rules(flows: dict[str, dict]) -> dict[str, dict]:
             "campo_cpf": "document",
             "campo_documento": "document",
             "campo_inscricao": "document",
-            "tipo_inscricao": "document_type",
+            "tipo_inscricao": "document_type_input",
             "campo_uf": "uf",
             "campo_data_nascimento": "birth_date",
             "link_emitir": "entry",
@@ -297,18 +347,19 @@ def _apply_certidoes_rules(flows: dict[str, dict]) -> dict[str, dict]:
 SITE_FLOWS = _apply_certidoes_rules(SITE_FLOWS)
 
 # Ordem oficial das certidões de CNPJ (a linha de CPF fica de fora):
-# 1 SICAF, 2 RECEITA CNPJ, 3 FGTS, 4 CNDT, 5 INELEGIBILIDADE/CNJ,
-# 6 CEIS/CGU, 7 CARTÃO CNPJ, 8 TCU, 9 SIMPLES NACIONAL.
+# 1 SICAF, 2 CADIN, 3 RECEITA CNPJ, 4 FGTS, 5 CNDT, 6 INELEGIBILIDADE/CNJ,
+# 7 CEIS/CGU, 8 CARTÃO CNPJ, 9 TCU, 10 SIMPLES NACIONAL.
 CNPJ_CERTIDAO_ORDER: dict[str, int] = {
     "sicaf": 1,
-    "receita_inss_cnpj": 2,
-    "fgts": 3,
-    "cndt": 4,
-    "inelegibilidade_cnj": 5,
-    "ceis_cgu": 6,
-    "cartao_cnpj": 7,
-    "tcu_inidoneos": 8,
-    "simples_nacional": 9,
+    "cadin": 2,
+    "receita_inss_cnpj": 3,
+    "fgts": 4,
+    "cndt": 5,
+    "inelegibilidade_cnj": 6,
+    "ceis_cgu": 7,
+    "cartao_cnpj": 8,
+    "tcu_inidoneos": 9,
+    "simples_nacional": 10,
 }
 
 
@@ -348,9 +399,13 @@ def resolve_site_pdf(directory: Path, site_code: str, documento_tipo: str | None
     return matches[0] if matches else None
 
 
-_VISIBLE_BROWSER_CONDITION = threading.Condition()
-_VISIBLE_BROWSER_EXCLUSIVE = False
-_VISIBLE_CNPJ_CAPTCHA_TABS = 0
+_CDP_CONNECT_TIMEOUT_MS = 20_000
+_CDP_CONNECT_LOCK_TIMEOUT_SECONDS = 65
+_CDP_CONNECT_LOCK = threading.Lock()
+_VISIBLE_TAB_LOCK_TIMEOUT_SECONDS = 300
+_VISIBLE_AUTOMATION_LOCK = threading.Lock()
+_VISIBLE_TAB_LOCKS: dict[str, threading.Lock] = {}
+_VISIBLE_TAB_LOCKS_GUARD = threading.Lock()
 
 CaptchaHandler = Callable[..., str | None]
 StatusHandler = Callable[[str, str, str | None], None]
@@ -443,26 +498,34 @@ def _start_visible_browser_for_cdp(cdp_url: str) -> bool:
     if not browser_candidates:
         return False
 
-    port = urlparse(cdp_url).port or 9222
-    profile_dir = resolve_project_path("data/browser-profiles/sigi-visible")
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    parsed_cdp_url = urlparse(cdp_url)
+    if parsed_cdp_url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    port = parsed_cdp_url.port or 9222
 
     launched = False
     for browser_path in browser_candidates:
-        command = [
-            browser_path,
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={profile_dir}",
-            "--profile-directory=Profile 1",
-            "--new-window",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-notifications",
-            "--disable-translate",
-            "--disable-features=Translate,TranslateUI",
-            "--lang=pt-BR",
-        ]
         try:
+            browser_name = Path(browser_path).stem.lower()
+            profile_dir = resolve_project_path(
+                f"data/browser-profiles/sigi-visible-{browser_name}-{port}-isolated"
+            )
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            command = [
+                browser_path,
+                f"--remote-debugging-port={port}",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-allow-origins=*",
+                f"--user-data-dir={profile_dir}",
+                "--profile-directory=Profile 1",
+                "--new-window",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-notifications",
+                "--disable-translate",
+                "--disable-features=Translate,TranslateUI",
+                "--lang=pt-BR",
+            ]
             subprocess.Popen(
                 command,
                 stdout=subprocess.DEVNULL,
@@ -487,65 +550,87 @@ def _start_visible_browser_for_cdp(cdp_url: str) -> bool:
 
 
 def _connect_with_cdp_fallback(playwright, cdp_url: str):
+    if not _CDP_CONNECT_LOCK.acquire(timeout=_CDP_CONNECT_LOCK_TIMEOUT_SECONDS):
+        raise SiteAutomationError(
+            "Outra conexão com o navegador ainda está sendo iniciada. "
+            "Aguarde e tente novamente."
+        )
     try:
-        return playwright.chromium.connect_over_cdp(cdp_url)
-    except Exception as error:
-        if "ECONNREFUSED" in str(error).upper():
-            if _start_visible_browser_for_cdp(cdp_url):
-                try:
-                    return playwright.chromium.connect_over_cdp(cdp_url)
-                except Exception:
-                    pass
+        if not _is_cdp_available(cdp_url) and not _start_visible_browser_for_cdp(cdp_url):
             raise SiteAutomationError(
-                "O navegador visível não está conectado via CDP. Inicie o Edge/Chrome existente "
-                "com --remote-debugging-port=9222; o SIGi não abrirá outra janela automaticamente."
-            ) from error
-        raise
+                "O navegador não está acessível via CDP e o SIGi não conseguiu iniciá-lo. "
+                "Verifique se Edge/Chrome está instalado, se CERTHUB_BROWSER_PATH aponta para o "
+                "executável e se o backend está na sessão interativa do operador."
+            )
+        try:
+            return playwright.chromium.connect_over_cdp(
+                cdp_url,
+                timeout=_CDP_CONNECT_TIMEOUT_MS,
+            )
+        except Exception as error:
+            if "ECONNREFUSED" in str(error).upper():
+                if _start_visible_browser_for_cdp(cdp_url):
+                    try:
+                        return playwright.chromium.connect_over_cdp(
+                            cdp_url,
+                            timeout=_CDP_CONNECT_TIMEOUT_MS,
+                        )
+                    except Exception as retry_error:
+                        raise SiteAutomationError(
+                            "O navegador do SIGi foi iniciado, mas o Playwright não conseguiu conectar ao "
+                            f"endpoint CDP {cdp_url}. Verifique se a janela está responsiva."
+                        ) from retry_error
+                raise SiteAutomationError(
+                    "O navegador não estava acessível via CDP. O SIGi tentou abrir uma janela visível "
+                    f"com perfil próprio no endpoint {cdp_url}, mas não conseguiu iniciar o navegador. "
+                    "Verifique se Edge/Chrome está instalado e se CERTHUB_BROWSER_PATH aponta para o executável. "
+                    "Em servidor sem área de trabalho, execute o backend na sessão interativa do operador."
+                ) from error
+            if "TIMEOUT" in str(error).upper():
+                raise SiteAutomationError(
+                    f"A conexão com o Chrome via CDP excedeu {_CDP_CONNECT_TIMEOUT_MS // 1000} segundos. "
+                    "Verifique se o navegador está responsivo e tente novamente."
+                ) from error
+            raise
+    finally:
+        _CDP_CONNECT_LOCK.release()
 
 
-def _reuse_visible_page(context, flow: dict, force_new: bool = False):
-    if force_new:
-        return context.new_page()
-    pages = [page for page in context.pages if not page.is_closed()]
-    blank_page = next((page for page in reversed(pages) if page.url == "about:blank"), None)
-    if blank_page is not None:
-        return blank_page
-    portal_hosts = {urlparse(item["url"]).netloc for item in SITE_FLOWS.values() if item.get("url")}
-    portal_page = next(
-        (page for page in reversed(pages) if urlparse(page.url).netloc in portal_hosts),
-        None,
-    )
-    return portal_page or context.new_page()
+def _visible_tab_lock(site_code: str) -> threading.Lock:
+    with _VISIBLE_TAB_LOCKS_GUARD:
+        return _VISIBLE_TAB_LOCKS.setdefault(site_code, threading.Lock())
 
 
-def _visible_browser_slot_kind(site_code: str, document: str) -> str:
-    document_digits = re.sub(r"\D", "", document)
-    if site_code in _PARALLEL_CNPJ_CAPTCHA_SITES and len(document_digits) == 14:
-        return "parallel-cnpj-captcha"
-    return "exclusive"
+def _mark_visible_page(page, site_code: str) -> None:
+    marker = json.dumps("sigi-certidoes:" + site_code)
+    page.evaluate(f"window.name = {marker}")
 
 
-def _acquire_visible_browser_slot(slot_kind: str) -> None:
-    global _VISIBLE_BROWSER_EXCLUSIVE, _VISIBLE_CNPJ_CAPTCHA_TABS
-    with _VISIBLE_BROWSER_CONDITION:
-        if slot_kind == "parallel-cnpj-captcha":
-            while _VISIBLE_BROWSER_EXCLUSIVE:
-                _VISIBLE_BROWSER_CONDITION.wait()
-            _VISIBLE_CNPJ_CAPTCHA_TABS += 1
-            return
-        while _VISIBLE_BROWSER_EXCLUSIVE or _VISIBLE_CNPJ_CAPTCHA_TABS:
-            _VISIBLE_BROWSER_CONDITION.wait()
-        _VISIBLE_BROWSER_EXCLUSIVE = True
+def _new_visible_page(context, site_code: str, flow: dict):
+    marker = f"sigi-certidoes:{site_code}"
+    portal_host = urlparse(flow["url"]).netloc
+    available_pages = [page for page in context.pages if not page.is_closed()]
 
+    for page in available_pages:
+        try:
+            if page.evaluate("window.name") == marker:
+                return page
+        except Exception:
+            continue
 
-def _release_visible_browser_slot(slot_kind: str) -> None:
-    global _VISIBLE_BROWSER_EXCLUSIVE, _VISIBLE_CNPJ_CAPTCHA_TABS
-    with _VISIBLE_BROWSER_CONDITION:
-        if slot_kind == "parallel-cnpj-captcha":
-            _VISIBLE_CNPJ_CAPTCHA_TABS = max(0, _VISIBLE_CNPJ_CAPTCHA_TABS - 1)
-        else:
-            _VISIBLE_BROWSER_EXCLUSIVE = False
-        _VISIBLE_BROWSER_CONDITION.notify_all()
+    for page in available_pages:
+        try:
+            page_name = page.evaluate("window.name")
+            page_host = urlparse(page.url).netloc
+            if not page_name and page_host == portal_host:
+                _mark_visible_page(page, site_code)
+                return page
+        except Exception:
+            continue
+
+    page = context.new_page()
+    _mark_visible_page(page, site_code)
+    return page
 
 
 def _visible_locator(page, selectors: list[str]):
@@ -735,42 +820,67 @@ def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
     if portal_error:
         raise SiteAutomationError(portal_error)
 
-    # Caixa may render the JSF select as a visually hidden native control behind
-    # its accessible custom dropdown. Inspect it directly; visibility is not
-    # required to read/select the native control.
-    type_locator = None
-    scopes = [page]
-    try:
-        scopes.extend(frame for frame in page.frames if frame != page.main_frame)
-    except Exception:
-        pass
-    for scope in scopes:
-        for selector in flow.get("document_type", []):
-            matches = scope.locator(selector)
-            try:
-                for index in range(matches.count()):
-                    candidate = matches.nth(index)
-                    selected_label = candidate.evaluate(
-                        "element => element.options?.[element.selectedIndex]?.textContent?.trim() || ''"
-                    )
-                    if str(selected_label).strip().casefold() != "cnpj":
-                        candidate.select_option(label="CNPJ")
+    digits = re.sub(r"\D", "", document)
+    if len(digits) == 11:
+        document_type = "CPF"
+    elif len(digits) == 14:
+        document_type = "CNPJ"
+    else:
+        raise SiteAutomationError("FGTS: informe um CPF com 11 dígitos ou CNPJ com 14 dígitos.")
+
+    custom_type = _wait_for_visible_locator(
+        page,
+        flow.get("document_type_input", []),
+        timeout_ms=10000,
+    )
+    if custom_type is not None:
+        selected_type = custom_type.input_value().strip().upper()
+        if selected_type != document_type:
+            _click_with_retry(page, custom_type)
+            option = _wait_for_visible_locator(
+                page,
+                [f"role=option[name='{document_type}']"],
+                timeout_ms=5000,
+            )
+            if option is None:
+                raise SiteAutomationError(f"Opção {document_type} do FGTS não localizada.")
+            _click_with_retry(page, option)
+            if custom_type.input_value().strip().upper() != document_type:
+                raise SiteAutomationError(f"O FGTS não selecionou {document_type}.")
+    else:
+        type_locator = None
+        scopes = [page]
+        try:
+            scopes.extend(frame for frame in page.frames if frame != page.main_frame)
+        except Exception:
+            pass
+        for scope in scopes:
+            for selector in flow.get("document_type", []):
+                matches = scope.locator(selector)
+                try:
+                    for index in range(matches.count()):
+                        candidate = matches.nth(index)
                         selected_label = candidate.evaluate(
                             "element => element.options?.[element.selectedIndex]?.textContent?.trim() || ''"
                         )
-                    if str(selected_label).strip().casefold() == "cnpj":
-                        type_locator = candidate
-                        break
-            except Exception:
-                continue
+                        if str(selected_label).strip().casefold() != document_type.casefold():
+                            candidate.select_option(label=document_type)
+                            selected_label = candidate.evaluate(
+                                "element => element.options?.[element.selectedIndex]?.textContent?.trim() || ''"
+                            )
+                        if str(selected_label).strip().casefold() == document_type.casefold():
+                            type_locator = candidate
+                            break
+                except Exception:
+                    continue
+                if type_locator is not None:
+                    break
             if type_locator is not None:
                 break
-        if type_locator is not None:
-            break
-    if type_locator is None:
-        raise SiteAutomationError("Lista para selecionar CNPJ no FGTS não localizada.")
+        if type_locator is None:
+            raise SiteAutomationError("Lista Tipo de Inscrição do FGTS não localizada.")
 
-    document_locator = _wait_for_visible_locator(page, flow["document"])
+    document_locator = _wait_for_fgts_inscription_locator(page, flow["document"])
     if document_locator is None:
         raise SiteAutomationError("Campo Inscrição do FGTS não localizado.")
     document_locator.fill(re.sub(r"\D", "", document))
@@ -801,18 +911,28 @@ def _run_fgts_macro(page, flow: dict, document: str, target: Path) -> None:
     visualize_button = _wait_for_visible_locator(page, flow["visualize"], timeout_ms=10000)
     if visualize_button is None:
         raise SiteAutomationError("Botão Visualizar do certificado FGTS não localizado.")
+    page.evaluate("window.print = () => {}; ")
     _click_with_retry(page, visualize_button)
 
-    print_button = _wait_for_visible_locator(page, flow["print"], timeout_ms=10000)
-    if print_button is None:
-        raise SiteAutomationError("Botão Imprimir do certificado FGTS não localizado.")
-    # The first Caixa print action opens its official print-only page. Export
-    # that page directly instead of opening a native Save As dialog, which
-    # would detach the browser flow and leave the consultation waiting.
-    page.evaluate("window.print = () => {}; ")
-    _click_with_retry(page, print_button)
+    print_button = _visible_locator(page, flow.get("print", []))
+    if print_button is not None:
+        _click_with_retry(page, print_button)
     page.pdf(path=str(target), format="A4", print_background=True, prefer_css_page_size=True)
     _validate_pdf_file(target, "FGTS")
+
+
+def _wait_for_fgts_inscription_locator(page, selectors: list[str], timeout_ms: int = 15000):
+    deadline = time.monotonic() + timeout_ms / 1000
+    label = re.compile(r"^Inscrição(?:\s*\*)?$", re.IGNORECASE)
+    while time.monotonic() < deadline:
+        labeled_input = page.get_by_label(label)
+        if labeled_input.count() == 1 and labeled_input.is_visible():
+            return labeled_input
+        locator = _visible_locator(page, selectors)
+        if locator is not None:
+            return locator
+        page.wait_for_timeout(250)
+    return None
 
 
 def _wait_for_url_fragment(page, fragment: str, site_name: str, timeout_ms: int = 15000) -> None:
@@ -879,7 +999,7 @@ def _write_pdf_response(response, target: Path, site_name: str) -> bool:
         headers = response.headers
         content_type = headers.get("content-type", "").lower()
         body = response.body()
-        if "pdf" in content_type and body.startswith(b"%PDF-"):
+        if body.startswith(b"%PDF-"):
             target.write_bytes(body)
             _validate_pdf_file(target, site_name)
             return True
@@ -919,6 +1039,27 @@ def _write_pdf_response(response, target: Path, site_name: str) -> bool:
     return True
 
 
+def _is_cnj_certificate_page(candidate, source_page, initial_url: str, flow: dict, document_digits: str) -> bool:
+    result_url = flow.get("result_url")
+    if result_url and result_url in candidate.url:
+        return True
+    if candidate is source_page and candidate.url == initial_url:
+        return False
+
+    text = candidate.locator("body").inner_text()
+    normalized_text = "".join(
+        character
+        for character in unicodedata.normalize("NFKD", text).casefold()
+        if not unicodedata.combining(character)
+    )
+    text_digits = re.sub(r"\D", "", text)
+    return (
+        "cadastro nacional de condenacoes civeis" in normalized_text
+        and "certidao negativa" in normalized_text
+        and document_digits in text_digits
+    )
+
+
 def _download_from_click(page, locator, target: Path, site_name: str, timeout_ms: int = 15000) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     responses = []
@@ -937,7 +1078,13 @@ def _download_from_click(page, locator, target: Path, site_name: str, timeout_ms
                 if _write_pdf_response(response, target, site_name):
                     return
             raise SiteAutomationError(f"{site_name}: o portal não iniciou o download do PDF.") from error
-        _validate_pdf_file(target, site_name)
+        try:
+            _validate_pdf_file(target, site_name)
+        except SiteAutomationError:
+            for response in reversed(responses):
+                if _write_pdf_response(response, target, site_name):
+                    return
+            raise
     finally:
         try:
             page.remove_listener("response", collect_response)
@@ -970,18 +1117,45 @@ def _handle_visible_captcha_if_present(
     return True
 
 
-def _run_receita_cpf_macro(page, flow: dict, document: str, birth_date: str, target: Path) -> None:
+def _run_receita_cpf_macro(
+    page,
+    flow: dict,
+    document: str,
+    birth_date: str,
+    target: Path,
+) -> None:
     document_locator = _wait_for_visible_locator(page, flow["document"])
     birth_date_locator = _wait_for_visible_locator(page, flow["birth_date"])
     if document_locator is None or birth_date_locator is None:
         raise SiteAutomationError("Receita CPF: campo CPF/data de nascimento não localizado.")
     document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
-    birth_date_locator.fill(datetime.strptime(birth_date, "%Y-%m-%d").strftime("%d/%m/%Y"))
-    _click_required(page, flow["submit"], "Receita CPF: botão Consultar Certidão não localizado.")
-    _wait_for_url_fragment(page, "/cpf/consultar", "Receita CPF")
-    _click_required(page, flow["submit"], "Receita CPF: segundo botão Consultar Certidão não localizado.")
-    _wait_for_url_fragment(page, "/cpf/consultar/resultado", "Receita CPF")
-    download_button = _visible_locator(page, flow["latest_second_copy"])
+    parsed_birth_date = datetime.strptime(birth_date, "%Y-%m-%d")
+    birth_date_type = (birth_date_locator.get_attribute("type") or "text").casefold()
+    birth_date_value = (
+        parsed_birth_date.strftime("%Y-%m-%d")
+        if birth_date_type == "date"
+        else parsed_birth_date.strftime("%d/%m/%Y")
+    )
+    birth_date_locator.fill(birth_date_value)
+    if birth_date_locator.input_value() != birth_date_value:
+        raise SiteAutomationError(
+            "Receita CPF: o campo não aceitou a data de nascimento; "
+            "a consulta foi interrompida antes da emissão."
+        )
+
+    initial_consult = _wait_for_visible_locator(page, flow["submit"])
+    if initial_consult is None:
+        raise SiteAutomationError("Receita CPF: botão Consultar Certidão não localizado na tela inicial.")
+    _click_with_retry(page, initial_consult)
+    _wait_for_url_fragment(page, "/cpf/consultar", "Receita CPF", timeout_ms=30000)
+
+    consult_period = _wait_for_visible_locator(page, flow["submit"])
+    if consult_period is None:
+        raise SiteAutomationError("Receita CPF: botão Consultar Certidão do período não localizado.")
+    _click_with_retry(page, consult_period)
+    _wait_for_url_fragment(page, "/cpf/consultar/resultado", "Receita CPF", timeout_ms=30000)
+
+    download_button = _wait_for_visible_locator(page, flow["latest_second_copy"], timeout_ms=30000)
     if download_button is None:
         raise SiteAutomationError("Receita CPF: ação 2ª Via da certidão mais recente não encontrada.")
     _download_from_click(page, download_button, target, "Receita CPF")
@@ -1280,20 +1454,42 @@ def _run_cndt_macro(page, flow: dict, document: str, target: Path, on_status, on
             "ou o campo CPF/CNPJ mudou; nenhuma emissão foi iniciada."
         )
     document_locator.fill(_formatted_document(re.sub(r"\D", "", document)))
-    submit_btn = _required_locator(page, flow["submit"], "CNDT: botão Emitir Certidão não localizado.")
-    _click_with_retry(page, submit_btn)
 
-    page.bring_to_front()
-    on_status("cndt", "aguardando_captcha", "Captcha apareceu na aba do TST. Resolva o CAPTCHA e clique em 'Emitir Certidão' para gerar o PDF.")
+    downloads: queue.Queue = queue.Queue()
 
-    _wait_for_manual_pdf(
-        page,
-        target,
-        "cndt",
-        "CNDT",
-        on_status,
-        f"Resolva o CAPTCHA, clique em 'Emitir Certidão' e salve/baixe o PDF como {target.name} na pasta mostrada no card 'Pasta da sessão'.",
-    )
+    def collect_download(download) -> None:
+        downloads.put(download)
+
+    page.on("download", collect_download)
+    try:
+        page.bring_to_front()
+        on_status(
+            "cndt",
+            "aguardando_captcha",
+            "Documento preenchido. Resolva o CAPTCHA e clique em 'Emitir Certidão'; "
+            "o download oficial será salvo automaticamente nesta consulta.",
+        )
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                download = downloads.get_nowait()
+            except queue.Empty:
+                page.wait_for_timeout(250)
+                continue
+            try:
+                download.save_as(target)
+            except Exception as error:
+                raise SiteAutomationError(
+                    "CNDT: não foi possível salvar o download oficial na pasta da consulta."
+                ) from error
+            _validate_pdf_file(target, "CNDT")
+            return
+        raise SiteAutomationError(
+            "CNDT: nenhum download foi recebido em até cinco minutos. "
+            "Resolva o CAPTCHA, clique em 'Emitir Certidão' e aguarde o download."
+        )
+    finally:
+        page.remove_listener("download", collect_download)
 
 
 def _run_cgu_macro(page, flow: dict, document: str, target: Path, on_status, on_captcha) -> None:
@@ -1363,10 +1559,149 @@ def _run_tcu_macro(page, flow: dict, document: str, document_type: str, target: 
         raise SiteAutomationError("TCU: campo CPF/CNPJ não localizado.")
     document_locator.fill(re.sub(r"\D", "", document))
     _click_required(page, flow["submit"], "TCU: botão Emitir certidão não localizado.")
+    if _wait_for_visible_locator(page, flow.get("result_notice", []), timeout_ms=20000) is None:
+        raise SiteAutomationError("TCU: a confirmação de certidão emitida não apareceu.")
     download_button = _wait_for_visible_locator(page, flow["download_button"], timeout_ms=20000)
     if download_button is None:
         raise SiteAutomationError("TCU: botão Baixar Certidão não apareceu após a consulta.")
     _download_from_click(page, download_button, target, "TCU")
+
+
+def _run_cnj_macro(page, flow: dict, document: str, target: Path) -> None:
+    document_digits = re.sub(r"\D", "", document)
+    document_type = "CPF" if len(document_digits) == 11 else "CNPJ" if len(document_digits) == 14 else None
+    if document_type is None:
+        raise SiteAutomationError("CNJ: o documento deve conter 11 dígitos para CPF ou 14 para CNPJ.")
+    _click_required(
+        page,
+        flow["person_type"][document_type],
+        f"CNJ: opção {document_type} não localizada.",
+    )
+
+    document_locator = _wait_for_locator_after_refresh(
+        page,
+        flow,
+        flow["document"],
+        timeout_ms=flow.get("document_timeout_ms", 15000),
+    )
+    if document_locator is None:
+        raise SiteAutomationError("CNJ: campo CPF/CNPJ não localizado.")
+    document_locator.fill(_formatted_document(document_digits))
+
+    search_locator = _wait_for_visible_locator(page, flow["search"])
+    if search_locator is None:
+        raise SiteAutomationError("CNJ: botão Pesquisar não localizado.")
+    _click_with_retry(page, search_locator)
+
+    certificate_button = _wait_for_visible_locator(page, flow["submit"])
+    if certificate_button is None:
+        raise SiteAutomationError("CNJ: botão Gerar Certidão Negativa não apareceu após a pesquisa.")
+
+    downloads = []
+    responses = []
+    popup_pages = []
+    invalid_download = False
+
+    def collect_download(download):
+        downloads.append(download)
+
+    def collect_response(response):
+        responses.append(response)
+
+    def collect_popup(popup):
+        popup_pages.append(popup)
+        popup.on("download", collect_download)
+        popup.on("response", collect_response)
+
+    initial_url = page.url
+    page.on("download", collect_download)
+    page.on("response", collect_response)
+    page.on("popup", collect_popup)
+    try:
+        deadline = time.monotonic() + 20000 / 1000
+        saved_downloads = 0
+        certificate_page = None
+        clicked = False
+        try:
+            with page.expect_download(timeout=8000) as download_info:
+                _click_with_retry(page, certificate_button)
+                clicked = True
+        except PlaywrightTimeoutError:
+            if not clicked:
+                raise SiteAutomationError(
+                    "CNJ: não foi possível clicar em Gerar Certidão Negativa."
+                )
+        else:
+            try:
+                download_info.value.save_as(target)
+                _validate_pdf_file(target, "CNJ")
+                return
+            except SiteAutomationError:
+                invalid_download = True
+        saved_downloads = len(downloads)
+        while time.monotonic() < deadline:
+            for response in reversed(responses):
+                if _write_pdf_response(response, target, "CNJ"):
+                    return
+            while saved_downloads < len(downloads):
+                download = downloads[saved_downloads]
+                saved_downloads += 1
+                try:
+                    download.save_as(target)
+                    _validate_pdf_file(target, "CNJ")
+                    return
+                except SiteAutomationError:
+                    invalid_download = True
+            certificate_page = next(
+                (
+                    candidate
+                    for candidate in [*popup_pages, page]
+                    if _is_cnj_certificate_page(
+                        candidate,
+                        page,
+                        initial_url,
+                        flow,
+                        document_digits,
+                    )
+                ),
+                None,
+            )
+            if certificate_page is not None:
+                break
+            page.wait_for_timeout(250)
+
+        if certificate_page is None:
+            for response in reversed(responses):
+                if _write_pdf_response(response, target, "CNJ"):
+                    return
+            while saved_downloads < len(downloads):
+                download = downloads[saved_downloads]
+                saved_downloads += 1
+                try:
+                    download.save_as(target)
+                    _validate_pdf_file(target, "CNJ")
+                    return
+                except SiteAutomationError:
+                    invalid_download = True
+        if certificate_page is None and not invalid_download and page.url == flow["url"]:
+            raise SiteAutomationError("CNJ: o portal não abriu a certidão após clicar em Gerar Certidão Negativa.")
+        if certificate_page is None:
+            if invalid_download:
+                raise SiteAutomationError(
+                    "CNJ: o download do portal não é PDF e a página oficial da certidão para impressão não apareceu."
+                )
+            raise SiteAutomationError("CNJ: o portal não apresentou a página oficial da certidão.")
+        page_text = certificate_page.locator("body").inner_text()
+        if "apresentou um erro ao processar sua solicitação" in page_text.casefold():
+            raise SiteAutomationError("CNJ: o portal informou erro ao gerar a certidão.")
+        _save_page_as_pdf(certificate_page, target, "CNJ")
+    finally:
+        page.remove_listener("download", collect_download)
+        page.remove_listener("response", collect_response)
+        page.remove_listener("popup", collect_popup)
+        for popup in popup_pages:
+            popup.remove_listener("download", collect_download)
+            popup.remove_listener("response", collect_response)
 
 
 def _run_simples_nacional_macro(page, flow: dict, document: str, target: Path, on_status, on_captcha) -> None:
@@ -1603,7 +1938,6 @@ def run_site(
         raise SiteAutomationError(f"Portal não configurado: {site_code}")
     execution_mode = flow.get("execution_mode", "INTERNO")
 
-    on_status(site_code, "rodando", None)
     target_root = (
         create_consultation_directory(re.sub(r"\D", "", document))[0]
         if output_root is None
@@ -1619,12 +1953,31 @@ def run_site(
     context = None
     page = None
     owns_browser = execution_mode == "INTERNO"
-    visible_slot_kind = None
+    visible_automation_lock = None
+    visible_tab_lock = None
 
     try:
+        if execution_mode == "VISÍVEL":
+            on_status(
+                site_code,
+                "rodando",
+                "Aguardando a liberação do Chrome para evitar conflito entre portais.",
+            )
+            if not _VISIBLE_AUTOMATION_LOCK.acquire(
+                timeout=_VISIBLE_TAB_LOCK_TIMEOUT_SECONDS
+            ):
+                raise SiteAutomationError(
+                    "A fila de automação visível do Chrome permaneceu ocupada por mais de "
+                    f"{_VISIBLE_TAB_LOCK_TIMEOUT_SECONDS // 60} minutos. Tente novamente."
+                )
+            visible_automation_lock = _VISIBLE_AUTOMATION_LOCK
         if execution_mode in {"VISÍVEL", "VISÍVEL/CAPTCHA", "TOKEN"}:
-            visible_slot_kind = _visible_browser_slot_kind(site_code, document)
-            _acquire_visible_browser_slot(visible_slot_kind)
+            visible_tab_lock = _visible_tab_lock(site_code)
+            if not visible_tab_lock.acquire(timeout=_VISIBLE_TAB_LOCK_TIMEOUT_SECONDS):
+                raise SiteAutomationError(
+                    f"O portal {site_code} continua ocupado em sua aba fixa há mais de "
+                    f"{_VISIBLE_TAB_LOCK_TIMEOUT_SECONDS // 60} minutos. Tente novamente."
+                )
         with sync_playwright() as playwright:
             if execution_mode in {"VISÍVEL", "VISÍVEL/CAPTCHA", "TOKEN"}:
                 cdp_url = get_env_var("CERTHUB_CDP_URL", "") or "http://127.0.0.1:9222"
@@ -1641,15 +1994,12 @@ def run_site(
                 if not browser.contexts:
                     raise SiteAutomationError("O navegador conectado por CDP não possui um contexto ativo.")
                 context = browser.contexts[0]
-                page = _reuse_visible_page(
-                    context,
-                    flow,
-                    force_new=visible_slot_kind == "parallel-cnpj-captcha",
-                )
+                page = _new_visible_page(context, site_code, flow)
             else:
                 browser = playwright.chromium.launch(headless=True)
                 context = browser.new_context(accept_downloads=True, locale="pt-BR")
                 page = context.new_page()
+            on_status(site_code, "rodando", None)
             pdf_responses = []
 
             def collect_pdf_response(response):
@@ -1659,6 +2009,8 @@ def run_site(
                 _install_portal_dialog_handler(page, site_code, on_status)
             page.on("response", collect_pdf_response)
             page.goto(flow["url"], wait_until="domcontentloaded", timeout=60000)
+            if execution_mode in {"VISÍVEL", "VISÍVEL/CAPTCHA", "TOKEN"}:
+                _mark_visible_page(page, site_code)
             _dismiss_cookie_consent(page)
             _prepare_site_entry(page, flow)
 
@@ -1699,6 +2051,10 @@ def run_site(
 
             if site_code == "tcu_inidoneos":
                 _run_tcu_macro(page, flow, document, (additional_data or {}).get("tipo", "CNPJ"), target)
+                return _build_pdf_result(site_code, flow, target)
+
+            if site_code == "inelegibilidade_cnj":
+                _run_cnj_macro(page, flow, document, target)
                 return _build_pdf_result(site_code, flow, target)
 
             if site_code == "simples_nacional":
@@ -1804,13 +2160,10 @@ def run_site(
                 browser.close()
             except Exception:
                 pass
-        elif page is not None and execution_mode not in {"VISÍVEL", "VISÍVEL/CAPTCHA", "TOKEN"}:
-            try:
-                page.close()
-            except Exception:
-                pass
-        if visible_slot_kind is not None:
-            _release_visible_browser_slot(visible_slot_kind)
+        if visible_tab_lock is not None:
+            visible_tab_lock.release()
+        if visible_automation_lock is not None:
+            visible_automation_lock.release()
 
 
 def _build_pdf_result(site_code: str, flow: dict, target: Path) -> dict:
